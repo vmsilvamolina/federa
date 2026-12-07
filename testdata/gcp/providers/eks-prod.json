@@ -1,0 +1,3 @@
+{"name":"projects/123/locations/global/workloadIdentityPools/eks-prod/providers/eks-use1",
+ "attributeMapping":{"google.subject":"assertion.sub"},
+ "oidc":{"issuerUri":"https://oidc.eks.us-east-1.amazonaws.com/id/ABC","allowedAudiences":["sts.amazonaws.com"]}}

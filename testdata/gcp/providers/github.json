@@ -1,0 +1,3 @@
+{"name":"projects/123/locations/global/workloadIdentityPools/github/providers/gh",
+ "attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository"},
+ "oidc":{"issuerUri":"https://token.actions.githubusercontent.com"}}

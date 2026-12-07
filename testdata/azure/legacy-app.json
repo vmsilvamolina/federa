@@ -1,0 +1,2 @@
+{"value":[{"name":"eks-any","issuer":"https://oidc.eks.us-east-1.amazonaws.com/id/ABC","subject":null,"audiences":["sts.amazonaws.com"],
+ "claimsMatchingExpression":{"value":"claims['sub'] matches 'system:serviceaccount:*'","languageVersion":1}}]}

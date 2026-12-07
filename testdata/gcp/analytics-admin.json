@@ -1,0 +1,3 @@
+{"bindings":[{"role":"roles/iam.workloadIdentityUser","members":[
+ "principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/eks-prod/*"]}],
+ "etag":"BwY"}
