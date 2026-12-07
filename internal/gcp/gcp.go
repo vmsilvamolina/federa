@@ -119,6 +119,13 @@ type Member struct {
 // IsGKEPool reports whether the pool is a GKE Workload Identity pool.
 func IsGKEPool(pool string) bool { return strings.HasSuffix(pool, ".svc.id.goog") }
 
+// IsGKEIssuerFor reports whether issuer is a GKE cluster in the pool's project:
+// https://container.googleapis.com/v1/projects/PROJECT/locations/L/clusters/C
+func IsGKEIssuerFor(issuer, pool string) bool {
+	project := strings.TrimSuffix(pool, ".svc.id.goog")
+	return strings.Contains(issuer, "container.googleapis.com/v1/projects/"+project+"/")
+}
+
 func ParseMember(m string) Member {
 	out := Member{Raw: m}
 	switch {
@@ -200,21 +207,4 @@ type BoundMember struct {
 	Member
 	Role      string
 	Condition *Condition
-}
-
-// Multi-tenant issuers: anyone with an account on the platform can mint a
-// token, so a provider without attributeCondition trusts the whole platform.
-var multiTenantIssuers = []string{
-	"token.actions.githubusercontent.com",
-	"gitlab.com",
-	"app.terraform.io",
-}
-
-func isMultiTenant(issuer string) bool {
-	for _, mt := range multiTenantIssuers {
-		if strings.Contains(issuer, mt) {
-			return true
-		}
-	}
-	return false
 }

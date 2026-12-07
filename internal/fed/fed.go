@@ -30,10 +30,26 @@ const (
 	FED002 = "FED002"
 	// FED003: audience not restricted.
 	FED003 = "FED003"
+	// FED004: the same issuer is used by more than one cluster, so tokens
+	// from one cluster are accepted wherever the other is trusted.
+	FED004 = "FED004"
+	// FED005: a service account annotation points to a principal whose
+	// trust does not accept that service account (broken or stale).
+	FED005 = "FED005"
+	// FED006: a principal is reachable from too many service accounts or
+	// from more than one namespace (blast radius).
+	FED006 = "FED006"
 	// FED007: trust accepts an audience that belongs to another cloud, so a
 	// token minted for that cloud can be replayed here.
 	FED007 = "FED007"
+	// FED008: a trust names an issuer that matches no collected cluster
+	// (deleted cluster or uncollected source; a dangling self-hosted issuer
+	// URL can be taken over).
+	FED008 = "FED008"
 )
+
+// K8s is used as the Cloud of findings about clusters and service accounts.
+const K8s Cloud = "k8s"
 
 type Finding struct {
 	ID        string   `json:"id"`
@@ -156,4 +172,23 @@ func DescribeSubjectPattern(v string) string {
 	default:
 		return "pattern match"
 	}
+}
+
+// Multi-tenant issuers: anyone with an account on the platform can mint a
+// token for them, so trusts on them must constrain the subject.
+var multiTenantIssuers = []string{
+	"token.actions.githubusercontent.com",
+	"gitlab.com",
+	"app.terraform.io",
+}
+
+// IsMultiTenantIssuer reports whether issuer is a shared CI/SaaS issuer.
+func IsMultiTenantIssuer(issuer string) bool {
+	n := NormalizeIssuer(issuer)
+	for _, mt := range multiTenantIssuers {
+		if n == mt || strings.HasPrefix(n, mt+"/") {
+			return true
+		}
+	}
+	return false
 }

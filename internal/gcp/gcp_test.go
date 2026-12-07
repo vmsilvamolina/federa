@@ -120,3 +120,20 @@ func TestAudience(t *testing.T) {
 		t.Errorf("AWS aud replayed to GCP: %s", v)
 	}
 }
+
+func TestGKEPoolOnlyTrustsGKEClustersOfProject(t *testing.T) {
+	p := policyWith("serviceAccount:proj.svc.id.goog[payments/api]")
+	sub := "system:serviceaccount:payments:api"
+	gke := "https://container.googleapis.com/v1/projects/proj/locations/us-central1/clusters/prod"
+	if v := Evaluate("sa", p, nil, fed.Token{Issuer: gke, Sub: sub})[0].Verdict; v != fed.Allowed {
+		t.Errorf("GKE cluster in project: %s", v)
+	}
+	for _, iss := range []string{
+		"https://oidc.eks.us-east-1.amazonaws.com/id/ABC",
+		"https://container.googleapis.com/v1/projects/other/locations/us-central1/clusters/prod",
+	} {
+		if v := Evaluate("sa", p, nil, fed.Token{Issuer: iss, Sub: sub})[0].Verdict; v != fed.Denied {
+			t.Errorf("%s must not match GKE pool of proj: %s", iss, v)
+		}
+	}
+}

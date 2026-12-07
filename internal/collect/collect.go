@@ -1,0 +1,330 @@
+// Package collect exports live federation configuration into a snapshot
+// directory, using the cloud CLIs already authenticated on the machine
+// (kubectl, aws, gcloud, az). Every command is read-only.
+package collect
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/vmsilvamolina/federa/internal/aws"
+	"github.com/vmsilvamolina/federa/internal/gcp"
+	"github.com/vmsilvamolina/federa/internal/snapshot"
+)
+
+// Runner executes a CLI and returns its stdout.
+type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// ExecRunner runs the real binary.
+func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 300 {
+			msg = msg[:300] + "..."
+		}
+		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, msg)
+	}
+	return stdout.Bytes(), nil
+}
+
+type Options struct {
+	Out                string
+	K8sContexts        []string
+	AWSProfiles        []string // "" = default credentials
+	GCPProjects        []string
+	AzureSubscriptions []string
+	AzureApps          bool // also scan app registrations (slow in large tenants)
+	Run                Runner
+	Log                io.Writer
+}
+
+// Manifest records what was collected; stored at _meta/manifest.json.
+type Manifest struct {
+	CollectedAt time.Time   `json:"collectedAt"`
+	Sources     []string    `json:"sources"`
+	Principals  []Principal `json:"principals"`
+	Errors      []string    `json:"errors,omitempty"`
+}
+
+// Principal maps a snapshot file name to the cloud identifiers that
+// Kubernetes annotations reference (role ARN, SA email, client ID).
+type Principal struct {
+	Cloud string `json:"cloud"`
+	Name  string `json:"name"`
+	ID    string `json:"id"`
+}
+
+type collector struct {
+	opts Options
+	man  Manifest
+	errs []error
+}
+
+func Collect(ctx context.Context, opts Options) (*Manifest, error) {
+	if opts.Run == nil {
+		opts.Run = ExecRunner
+	}
+	if opts.Log == nil {
+		opts.Log = io.Discard
+	}
+	c := &collector{opts: opts, man: Manifest{CollectedAt: time.Now().UTC()}}
+
+	for _, kc := range opts.K8sContexts {
+		c.k8s(ctx, kc)
+	}
+	for _, p := range opts.AWSProfiles {
+		c.aws(ctx, p)
+	}
+	for _, p := range opts.GCPProjects {
+		c.gcp(ctx, p)
+	}
+	for _, s := range opts.AzureSubscriptions {
+		c.azure(ctx, s)
+	}
+
+	for _, e := range c.errs {
+		c.man.Errors = append(c.man.Errors, e.Error())
+	}
+	if err := c.write("_meta/manifest.json", c.man); err != nil {
+		c.errs = append(c.errs, err)
+	}
+	return &c.man, errors.Join(c.errs...)
+}
+
+func (c *collector) logf(format string, a ...any) { fmt.Fprintf(c.opts.Log, format+"\n", a...) }
+
+func (c *collector) fail(err error) {
+	c.errs = append(c.errs, err)
+	c.logf("  ! %v", err)
+}
+
+func (c *collector) run(ctx context.Context, v any, name string, args ...string) bool {
+	out, err := c.opts.Run(ctx, name, args...)
+	if err != nil {
+		c.fail(err)
+		return false
+	}
+	if err := json.Unmarshal(out, v); err != nil {
+		c.fail(fmt.Errorf("%s %s: decode output: %w", name, strings.Join(args, " "), err))
+		return false
+	}
+	return true
+}
+
+var unsafe = strings.NewReplacer("/", "_", `\`, "_", ":", "_", "*", "_", "?", "_", `"`, "_", "<", "_", ">", "_", "|", "_", " ", "_")
+
+func safe(s string) string { return unsafe.Replace(s) }
+
+func (c *collector) write(rel string, v any) error {
+	p := filepath.Join(c.opts.Out, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, append(b, '\n'), 0o644)
+}
+
+func (c *collector) save(rel string, v any) {
+	if err := c.write(rel, v); err != nil {
+		c.fail(err)
+	}
+}
+
+// ---- Kubernetes ----
+
+func (c *collector) k8s(ctx context.Context, kctx string) {
+	c.logf("k8s %s", kctx)
+	c.man.Sources = append(c.man.Sources, "k8s:"+kctx)
+
+	var disc struct {
+		Issuer string `json:"issuer"`
+	}
+	c.run(ctx, &disc, "kubectl", "--context", kctx, "get", "--raw", "/.well-known/openid-configuration")
+
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Namespace   string            `json:"namespace"`
+				Name        string            `json:"name"`
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if !c.run(ctx, &list, "kubectl", "--context", kctx, "get", "serviceaccounts", "--all-namespaces", "-o", "json") {
+		return
+	}
+	cl := snapshot.Cluster{Name: kctx, Issuer: disc.Issuer}
+	for _, it := range list.Items {
+		cl.ServiceAccounts = append(cl.ServiceAccounts, snapshot.ServiceAccount{
+			Namespace: it.Metadata.Namespace, Name: it.Metadata.Name, Annotations: federationAnnotations(it.Metadata.Annotations),
+		})
+	}
+	c.logf("  %d service accounts, issuer %q", len(cl.ServiceAccounts), cl.Issuer)
+	c.save("k8s/"+safe(kctx)+".json", cl)
+}
+
+// AnnotationKeys link a service account to a cloud principal.
+var AnnotationKeys = []string{
+	"eks.amazonaws.com/role-arn",
+	"iam.gke.io/gcp-service-account",
+	"azure.workload.identity/client-id",
+}
+
+func federationAnnotations(a map[string]string) map[string]string {
+	var out map[string]string
+	for _, k := range AnnotationKeys {
+		if v, ok := a[k]; ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// ---- AWS ----
+
+func (c *collector) aws(ctx context.Context, profile string) {
+	args := []string{"iam", "list-roles", "--output", "json"}
+	label := "default"
+	if profile != "" {
+		args = append(args, "--profile", profile)
+		label = profile
+	}
+	c.logf("aws %s", label)
+	c.man.Sources = append(c.man.Sources, "aws:"+label)
+
+	var res struct {
+		Roles []map[string]json.RawMessage `json:"Roles"`
+	}
+	if !c.run(ctx, &res, "aws", args...) {
+		return
+	}
+	n := 0
+	for _, role := range res.Roles {
+		var name, arn string
+		_ = json.Unmarshal(role["RoleName"], &name)
+		_ = json.Unmarshal(role["Arn"], &arn)
+		doc := map[string]any{"Role": role}
+		b, _ := json.Marshal(doc)
+		pol, err := aws.ParseTrustPolicy(string(b))
+		if err != nil || len(pol.FederatedTrusts()) == 0 {
+			continue
+		}
+		c.save("aws/"+safe(name)+".json", doc)
+		c.man.Principals = append(c.man.Principals, Principal{Cloud: "aws", Name: safe(name), ID: arn})
+		n++
+	}
+	c.logf("  %d roles, %d with OIDC federation", len(res.Roles), n)
+}
+
+// ---- GCP ----
+
+func (c *collector) gcp(ctx context.Context, project string) {
+	c.logf("gcp %s", project)
+	c.man.Sources = append(c.man.Sources, "gcp:"+project)
+
+	var pools []struct {
+		Name     string `json:"name"`
+		Disabled bool   `json:"disabled"`
+	}
+	if c.run(ctx, &pools, "gcloud", "iam", "workload-identity-pools", "list", "--location=global", "--project", project, "--format=json") {
+		for _, p := range pools {
+			pool := p.Name[strings.LastIndex(p.Name, "/")+1:]
+			var provs []json.RawMessage
+			if c.run(ctx, &provs, "gcloud", "iam", "workload-identity-pools", "providers", "list",
+				"--workload-identity-pool="+pool, "--location=global", "--project", project, "--format=json") {
+				c.save("gcp/providers/"+safe(project+"_"+pool)+".json", provs)
+			}
+		}
+		c.logf("  %d workload identity pools", len(pools))
+	}
+
+	var sas []struct {
+		Email string `json:"email"`
+	}
+	if !c.run(ctx, &sas, "gcloud", "iam", "service-accounts", "list", "--project", project, "--format=json") {
+		return
+	}
+	n := 0
+	for _, sa := range sas {
+		var raw json.RawMessage
+		if !c.run(ctx, &raw, "gcloud", "iam", "service-accounts", "get-iam-policy", sa.Email, "--project", project, "--format=json") {
+			continue
+		}
+		pol, err := gcp.ParsePolicy(raw)
+		if err != nil || len(pol.FederatedMembers()) == 0 {
+			continue
+		}
+		c.save("gcp/"+safe(sa.Email)+".json", raw)
+		c.man.Principals = append(c.man.Principals, Principal{Cloud: "gcp", Name: safe(sa.Email), ID: sa.Email})
+		n++
+	}
+	c.logf("  %d service accounts, %d with federated members", len(sas), n)
+}
+
+// ---- Azure ----
+
+func (c *collector) azure(ctx context.Context, sub string) {
+	c.logf("azure %s", sub)
+	c.man.Sources = append(c.man.Sources, "azure:"+sub)
+
+	var ids []struct {
+		Name          string `json:"name"`
+		ResourceGroup string `json:"resourceGroup"`
+		ClientID      string `json:"clientId"`
+	}
+	if c.run(ctx, &ids, "az", "identity", "list", "--subscription", sub, "-o", "json") {
+		n := 0
+		for _, id := range ids {
+			var creds []json.RawMessage
+			if !c.run(ctx, &creds, "az", "identity", "federated-credential", "list",
+				"--identity-name", id.Name, "--resource-group", id.ResourceGroup, "--subscription", sub, "-o", "json") || len(creds) == 0 {
+				continue
+			}
+			c.save("azure/"+safe(id.Name)+".json", creds)
+			c.man.Principals = append(c.man.Principals, Principal{Cloud: "azure", Name: safe(id.Name), ID: id.ClientID})
+			n++
+		}
+		c.logf("  %d managed identities, %d with federated credentials", len(ids), n)
+	}
+
+	if !c.opts.AzureApps {
+		return
+	}
+	var apps []struct {
+		AppID       string `json:"appId"`
+		DisplayName string `json:"displayName"`
+	}
+	if !c.run(ctx, &apps, "az", "ad", "app", "list", "--all", "--query", "[].{appId:appId,displayName:displayName}", "-o", "json") {
+		return
+	}
+	n := 0
+	for _, app := range apps {
+		var creds []json.RawMessage
+		if !c.run(ctx, &creds, "az", "ad", "app", "federated-credential", "list", "--id", app.AppID, "-o", "json") || len(creds) == 0 {
+			continue
+		}
+		name := safe("app-" + app.DisplayName)
+		c.save("azure/"+name+".json", creds)
+		c.man.Principals = append(c.man.Principals, Principal{Cloud: "azure", Name: name, ID: app.AppID})
+		n++
+	}
+	c.logf("  %d app registrations, %d with federated credentials", len(apps), n)
+}

@@ -64,7 +64,7 @@ func AnalyzeProviders(providers []Provider) []fed.Finding {
 			out = append(out, fed.Finding{ID: id, Severity: sev, Cloud: fed.GCP, Principal: pv.Name, Issuer: issuer, Message: msg})
 		}
 		name := segmentAfter(pv.Name, "providers/")
-		if pv.AttributeCondition == "" && isMultiTenant(pv.Issuer()) {
+		if pv.AttributeCondition == "" && fed.IsMultiTenantIssuer(pv.Issuer()) {
 			add(fed.FED001, fed.SevCritical, pv.Issuer(), fmt.Sprintf("provider %s trusts a multi-tenant issuer with no attributeCondition: any account on that platform can mint accepted tokens", name))
 		}
 		if pv.OIDC != nil {
@@ -87,6 +87,10 @@ func Evaluate(sa string, p *Policy, providers []Provider, tok fed.Token) []fed.A
 	for _, m := range p.FederatedMembers() {
 		acc := fed.Access{Cloud: fed.GCP, Principal: sa, Via: m.Pool, Verdict: fed.Denied}
 		gke := IsGKEPool(m.Pool)
+		// GKE pools only trust GKE clusters of the same project.
+		if gke && tok.Issuer != "" && !IsGKEIssuerFor(tok.Issuer, m.Pool) {
+			continue
+		}
 
 		// For external pools with known providers, the token issuer must match one.
 		var prov *Provider

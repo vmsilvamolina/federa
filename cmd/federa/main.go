@@ -2,46 +2,40 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
+	"os/signal"
 	"sort"
 	"strings"
 	"text/tabwriter"
 
-	"github.com/vmsilvamolina/federa/internal/aws"
-	"github.com/vmsilvamolina/federa/internal/azure"
+	"github.com/vmsilvamolina/federa/internal/collect"
 	"github.com/vmsilvamolina/federa/internal/fed"
-	"github.com/vmsilvamolina/federa/internal/gcp"
+	"github.com/vmsilvamolina/federa/internal/graph"
+	"github.com/vmsilvamolina/federa/internal/snapshot"
 )
 
 const usage = `federa — what can this workload become, across clouds?
 
-Usage:
-  federa scan [DIR...] [--aws F]... [--gcp F]... [--gcp-provider F]... [--azure F]...
-              [-sub SUBJECT [-issuer ISSUER] [-aud AUDIENCE]] [-all] [-o table|json]
+Commands:
+  collect     Export live federation config with kubectl/aws/gcloud/az (read-only)
+  scan        Report federation findings; with -sub, test one token everywhere
+  can-become  Cloud principals a Kubernetes service account can become
+  who-can     Kubernetes service accounts that can become a cloud principal
 
-Inputs (offline exports):
-  --aws F           IAM role trust policy (raw, URL-encoded, or 'aws iam get-role' output)
-  --gcp F           service account IAM policy ('gcloud iam service-accounts get-iam-policy')
-  --gcp-provider F  WIF provider(s) ('gcloud iam workload-identity-pools providers describe|list')
-  --azure F         federated identity credentials ('az identity|ad app federated-credential list')
-  DIR               directory with aws/, gcp/, gcp/providers/ and azure/ subfolders
+Run 'federa <command> -h' for flags.
 
-  The principal name is the file name without extension.
+Exit codes: 0 clean, 3 findings / matches, 1 error, 2 usage.
+`
 
-Query:
-  -sub      token subject, e.g. system:serviceaccount:payments:api or spiffe://td/ns/x/sa/y
-  -issuer   token issuer (recommended: without it every issuer is assumed)
-  -aud      token audience (default: each cloud's default audience)
-  -all      also list principals the subject cannot become
-
-Exit codes: 0 clean, 3 findings, 1 error, 2 usage.
+const inputsHelp = `
+Inputs: snapshot DIRs (from 'federa collect' or hand-made, with k8s/, aws/,
+gcp/, gcp/providers/, azure/ subfolders) and/or single files:
+  --k8s F --aws F --gcp F --gcp-provider F --azure F
 `
 
 type multiFlag []string
@@ -54,206 +48,291 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	switch os.Args[1] {
-	case "scan":
-		os.Exit(runScan(os.Args[2:], os.Stdout, os.Stderr))
-	case "-h", "--help", "help":
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	cmds := map[string]func(context.Context, []string, io.Writer, io.Writer) int{
+		"collect":    runCollect,
+		"scan":       runScan,
+		"can-become": runCanBecome,
+		"who-can":    runWhoCan,
+	}
+	name := os.Args[1]
+	if name == "-h" || name == "--help" || name == "help" {
 		fmt.Print(usage)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+		return
+	}
+	cmd, ok := cmds[name]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", name, usage)
 		os.Exit(2)
 	}
+	os.Exit(cmd(ctx, os.Args[2:], os.Stdout, os.Stderr))
 }
 
-type inputs struct {
-	aws, gcp, gcpProviders, azure []string
-}
-
-func runScan(args []string, out, errOut io.Writer) int {
-	fl := flag.NewFlagSet("scan", flag.ContinueOnError)
-	fl.SetOutput(errOut)
-	var in inputs
-	fl.Var((*multiFlag)(&in.aws), "aws", "")
-	fl.Var((*multiFlag)(&in.gcp), "gcp", "")
-	fl.Var((*multiFlag)(&in.gcpProviders), "gcp-provider", "")
-	fl.Var((*multiFlag)(&in.azure), "azure", "")
-	sub := fl.String("sub", "", "")
-	issuer := fl.String("issuer", "", "")
-	aud := fl.String("aud", "", "")
-	all := fl.Bool("all", false, "")
-	format := fl.String("o", "table", "")
-	fl.Usage = func() { fmt.Fprint(errOut, usage) }
-
-	// Allow flags after positional dirs: parse repeatedly.
-	var dirs []string
-	rest := args
+// parseInterleaved parses flags that may appear before or after positional args.
+func parseInterleaved(fl *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
 	for {
-		if err := fl.Parse(rest); err != nil {
-			return 2
+		if err := fl.Parse(args); err != nil {
+			return nil, err
 		}
 		if fl.NArg() == 0 {
-			break
+			return pos, nil
 		}
-		dirs = append(dirs, fl.Arg(0))
-		rest = fl.Args()[1:]
+		pos = append(pos, fl.Arg(0))
+		args = fl.Args()[1:]
 	}
+}
+
+type inputFlags struct{ files snapshot.Files }
+
+func (in *inputFlags) register(fl *flag.FlagSet) {
+	fl.Var((*multiFlag)(&in.files.K8s), "k8s", "cluster snapshot file")
+	fl.Var((*multiFlag)(&in.files.AWS), "aws", "IAM role / trust policy file")
+	fl.Var((*multiFlag)(&in.files.GCP), "gcp", "service account IAM policy file")
+	fl.Var((*multiFlag)(&in.files.GCPProviders), "gcp-provider", "WIF provider(s) file")
+	fl.Var((*multiFlag)(&in.files.Azure), "azure", "federated credentials file")
+}
+
+func (in *inputFlags) load(dirs []string, errOut io.Writer) (*snapshot.Snapshot, bool) {
 	for _, d := range dirs {
-		if err := discover(d, &in); err != nil {
+		if err := in.files.Discover(d); err != nil {
 			fmt.Fprintln(errOut, err)
-			return 1
+			return nil, false
 		}
 	}
-	if len(in.aws)+len(in.gcp)+len(in.azure) == 0 {
-		fmt.Fprint(errOut, "no inputs\n\n"+usage)
+	if in.files.Empty() {
+		fmt.Fprint(errOut, "no inputs: pass a snapshot directory or files\n"+inputsHelp)
+		return nil, false
+	}
+	snap, err := snapshot.Load(in.files)
+	if err != nil {
+		// Partial load: warn and continue with what parsed.
+		fmt.Fprintln(errOut, "warning:", err)
+	}
+	return snap, true
+}
+
+func newFlagSet(name, synopsis string, errOut io.Writer) *flag.FlagSet {
+	fl := flag.NewFlagSet(name, flag.ContinueOnError)
+	fl.SetOutput(errOut)
+	fl.Usage = func() {
+		fmt.Fprintf(errOut, "Usage: federa %s %s\n\n", name, synopsis)
+		fl.PrintDefaults()
+		if name != "collect" {
+			fmt.Fprint(errOut, inputsHelp)
+		}
+	}
+	return fl
+}
+
+// ---- collect ----
+
+func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("collect", "-out DIR [--context C]... [--aws-profile P]... [--gcp-project P]... [--azure-subscription S]...", errOut)
+	var opts collect.Options
+	fl.StringVar(&opts.Out, "out", "", "snapshot directory to write (required)")
+	fl.Var((*multiFlag)(&opts.K8sContexts), "context", "kubectl context to collect (repeatable)")
+	fl.Var((*multiFlag)(&opts.AWSProfiles), "aws-profile", "AWS CLI profile (repeatable; 'default' for default credentials)")
+	fl.Var((*multiFlag)(&opts.GCPProjects), "gcp-project", "GCP project ID (repeatable)")
+	fl.Var((*multiFlag)(&opts.AzureSubscriptions), "azure-subscription", "Azure subscription ID or name (repeatable)")
+	fl.BoolVar(&opts.AzureApps, "azure-apps", false, "also scan Entra app registrations (slow in large tenants)")
+	if _, err := parseInterleaved(fl, args); err != nil {
+		return 2
+	}
+	if opts.Out == "" {
+		fmt.Fprintln(errOut, "-out is required")
+		return 2
+	}
+	if len(opts.K8sContexts)+len(opts.AWSProfiles)+len(opts.GCPProjects)+len(opts.AzureSubscriptions) == 0 {
+		fmt.Fprintln(errOut, "nothing to collect: pass --context, --aws-profile, --gcp-project or --azure-subscription")
+		return 2
+	}
+	for i, p := range opts.AWSProfiles {
+		if p == "default" {
+			opts.AWSProfiles[i] = ""
+		}
+	}
+	opts.Log = errOut
+	man, err := collect.Collect(ctx, opts)
+	fmt.Fprintf(out, "Snapshot written to %s: %d sources, %d federated principals.\n", opts.Out, len(man.Sources), len(man.Principals))
+	if err != nil {
+		fmt.Fprintf(errOut, "%d source(s) failed; see %s/_meta/manifest.json\n", len(man.Errors), opts.Out)
+		return 1
+	}
+	return 0
+}
+
+// ---- scan ----
+
+func runScan(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("scan", "[DIR...] [-sub SUBJECT [-issuer ISSUER] [-aud AUDIENCE]] [-all] [-o table|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	sub := fl.String("sub", "", "token subject to test, e.g. system:serviceaccount:ns:sa or spiffe://td/...")
+	issuer := fl.String("issuer", "", "token issuer (without it every issuer is assumed)")
+	aud := fl.String("aud", "", "token audience (default: each cloud's default)")
+	all := fl.Bool("all", false, "also list principals the subject cannot become")
+	format := fl.String("o", "table", "output: table|json")
+	blast := fl.Int("blast-radius", 5, "FED006: max service accounts that may reach one principal")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
 		return 2
 	}
 
-	tok := fed.Token{Issuer: *issuer, Sub: *sub, Aud: *aud}
-	findings, accesses, err := scan(in, tok)
-	if err != nil {
-		fmt.Fprintln(errOut, err)
-		return 1
-	}
-	if *sub == "" {
-		accesses = nil
-	}
-
+	findings := snap.Findings()
+	// Graph checks (FED004/005/006/008) need cluster snapshots.
+	findings = append(findings, snap.GraphFindings(snap.Graph(), snapshot.GraphOptions{BlastRadius: *blast})...)
 	sortFindings(findings)
-	sortAccesses(accesses)
-	if !*all {
-		accesses = withoutDenied(accesses)
+	tok := fed.Token{Issuer: *issuer, Sub: *sub, Aud: *aud}
+	var accesses []fed.Access
+	if *sub != "" {
+		accesses = snap.Evaluate(tok)
+		sortAccesses(accesses)
+		if !*all {
+			accesses = withoutDenied(accesses)
+		}
 	}
 
 	if *format == "json" {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
 		res := map[string]any{"findings": findings}
 		if *sub != "" {
 			res["query"] = tok
 			res["access"] = accesses
 		}
-		_ = enc.Encode(res)
+		writeJSON(out, res)
 	} else {
-		printTable(out, findings, accesses, tok)
+		printFindings(out, findings)
+		if *sub != "" {
+			who := *issuer
+			if who == "" {
+				who = "any issuer"
+			}
+			fmt.Fprintf(out, "\n%s (%s) can become:\n", *sub, who)
+			printAccesses(out, accesses)
+		}
 	}
-
 	if len(findings) > 0 {
 		return 3
 	}
 	return 0
 }
 
-// discover classifies files under dir by their parent folder name.
-func discover(dir string, in *inputs) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || filepath.Ext(p) != ".json" {
-			return nil
-		}
-		parent := filepath.Base(filepath.Dir(p))
-		grand := filepath.Base(filepath.Dir(filepath.Dir(p)))
-		switch {
-		case parent == "providers" && grand == "gcp":
-			in.gcpProviders = append(in.gcpProviders, p)
-		case parent == "aws":
-			in.aws = append(in.aws, p)
-		case parent == "gcp":
-			in.gcp = append(in.gcp, p)
-		case parent == "azure":
-			in.azure = append(in.azure, p)
-		}
-		return nil
-	})
+// ---- can-become / who-can ----
+
+func runCanBecome(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("can-become", "[DIR...] -sa [CLUSTER/]NAMESPACE/NAME [-o table|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	ref := fl.String("sa", "", "service account: cluster/ns/name, ns/name or system:serviceaccount:ns:name")
+	format := fl.String("o", "table", "output: table|json")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	if *ref == "" {
+		fmt.Fprintln(errOut, "-sa is required")
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
+		return 2
+	}
+	if len(snap.Clusters) == 0 {
+		fmt.Fprintln(errOut, "no cluster snapshots (k8s/): run 'federa collect --context ...' or use 'scan -sub'")
+		return 2
+	}
+	g := snap.Graph()
+	ids := snapshot.ResolveSA(g, *ref)
+	if len(ids) == 0 {
+		fmt.Fprintf(errOut, "service account %q not found\n", *ref)
+		return 1
+	}
+	return printEdges(out, *format, g, ids, func(id string) []graph.Edge { return g.Out(id) }, "can become", func(e graph.Edge) string { return e.To })
 }
 
-func principalName(path string) string {
-	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("who-can", "[DIR...] -principal [CLOUD:]NAME [-o table|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	ref := fl.String("principal", "", "cloud principal: aws:role, gcp:sa-email, azure:identity (or bare name)")
+	format := fl.String("o", "table", "output: table|json")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	if *ref == "" {
+		fmt.Fprintln(errOut, "-principal is required")
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
+		return 2
+	}
+	if len(snap.Clusters) == 0 {
+		fmt.Fprintln(errOut, "no cluster snapshots (k8s/): who-can needs the service accounts to test")
+		return 2
+	}
+	g := snap.Graph()
+	ids := snapshot.ResolvePrincipal(g, *ref)
+	if len(ids) == 0 {
+		fmt.Fprintf(errOut, "principal %q not found\n", *ref)
+		return 1
+	}
+	return printEdges(out, *format, g, ids, func(id string) []graph.Edge { return g.In(id) }, "can be assumed by", func(e graph.Edge) string { return e.From })
 }
 
-func scan(in inputs, tok fed.Token) ([]fed.Finding, []fed.Access, error) {
-	var findings []fed.Finding
-	var accesses []fed.Access
-	var errs []error
-
-	for _, f := range in.aws {
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		p, err := aws.ParseTrustPolicy(string(raw))
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", f, err))
-			continue
-		}
-		name := principalName(f)
-		findings = append(findings, aws.Analyze(name, p)...)
-		accesses = append(accesses, aws.Evaluate(name, p, tok)...)
+func printEdges(out io.Writer, format string, g *graph.Graph, ids []string, edges func(string) []graph.Edge, verb string, other func(graph.Edge) string) int {
+	type result struct {
+		Node  string       `json:"node"`
+		Edges []graph.Edge `json:"edges"`
+	}
+	var results []result
+	matches := 0
+	for _, id := range ids {
+		es := edges(id)
+		sort.SliceStable(es, func(i, j int) bool {
+			if es[i].Verdict != es[j].Verdict {
+				return es[i].Verdict < es[j].Verdict // ALLOWED < CONDITIONAL
+			}
+			return other(es[i]) < other(es[j])
+		})
+		matches += len(es)
+		results = append(results, result{Node: id, Edges: es})
 	}
 
-	var providers []gcp.Provider
-	for _, f := range in.gcpProviders {
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, err)
-			continue
+	if format == "json" {
+		writeJSON(out, results)
+	} else {
+		for i, r := range results {
+			if i > 0 {
+				fmt.Fprintln(out)
+			}
+			fmt.Fprintf(out, "%s %s:\n", r.Node, verb)
+			if len(r.Edges) == 0 {
+				fmt.Fprintln(out, "  nothing")
+				continue
+			}
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "  VERDICT\tNODE\tAUDIENCES\tVIA\tNOTE")
+			for _, e := range r.Edges {
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", e.Verdict, other(e), strings.Join(e.Audiences, ","), e.Via, e.Note)
+			}
+			tw.Flush()
 		}
-		ps, err := gcp.ParseProviders(raw)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", f, err))
-			continue
-		}
-		providers = append(providers, ps...)
 	}
-	findings = append(findings, gcp.AnalyzeProviders(providers)...)
-	for _, f := range in.gcp {
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		p, err := gcp.ParsePolicy(raw)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", f, err))
-			continue
-		}
-		name := principalName(f)
-		findings = append(findings, gcp.AnalyzePolicy(name, p, providers)...)
-		accesses = append(accesses, gcp.Evaluate(name, p, providers, tok)...)
+	if matches > 0 {
+		return 3
 	}
-
-	for _, f := range in.azure {
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		cs, err := azure.ParseCredentials(raw)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", f, err))
-			continue
-		}
-		name := principalName(f)
-		findings = append(findings, azure.Analyze(name, cs)...)
-		accesses = append(accesses, azure.Evaluate(name, cs, tok)...)
-	}
-
-	return dedupe(findings), accesses, errors.Join(errs...)
+	return 0
 }
 
-func dedupe(fs []fed.Finding) []fed.Finding {
-	seen := map[fed.Finding]bool{}
-	var out []fed.Finding
-	for _, f := range fs {
-		if !seen[f] {
-			seen[f] = true
-			out = append(out, f)
-		}
-	}
-	return out
-}
+// ---- output helpers ----
 
 var sevRank = map[fed.Severity]int{fed.SevCritical: 0, fed.SevHigh: 1, fed.SevMedium: 2}
 var verdictRank = map[fed.Verdict]int{fed.Allowed: 0, fed.Conditional: 1, fed.Denied: 2}
@@ -292,31 +371,31 @@ func withoutDenied(as []fed.Access) []fed.Access {
 	return out
 }
 
-func printTable(out io.Writer, findings []fed.Finding, accesses []fed.Access, tok fed.Token) {
-	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+func writeJSON(out io.Writer, v any) {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func printFindings(out io.Writer, findings []fed.Finding) {
 	if len(findings) == 0 {
 		fmt.Fprintln(out, "No findings.")
-	} else {
-		fmt.Fprintln(tw, "ID\tSEVERITY\tCLOUD\tPRINCIPAL\tMESSAGE")
-		for _, f := range findings {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", f.ID, f.Severity, f.Cloud, f.Principal, f.Message)
-		}
-		tw.Flush()
-	}
-
-	if tok.Sub == "" {
 		return
 	}
-	issuer := tok.Issuer
-	if issuer == "" {
-		issuer = "any issuer"
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tSEVERITY\tCLOUD\tPRINCIPAL\tMESSAGE")
+	for _, f := range findings {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", f.ID, f.Severity, f.Cloud, f.Principal, f.Message)
 	}
-	fmt.Fprintf(out, "\n%s (%s) can become:\n", tok.Sub, issuer)
+	tw.Flush()
+}
+
+func printAccesses(out io.Writer, accesses []fed.Access) {
 	if len(accesses) == 0 {
 		fmt.Fprintln(out, "  nothing")
 		return
 	}
-	tw = tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "  VERDICT\tCLOUD\tPRINCIPAL\tVIA\tNOTE")
 	for _, a := range accesses {
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", a.Verdict, a.Cloud, a.Principal, a.Via, a.Note)

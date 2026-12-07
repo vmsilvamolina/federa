@@ -1,0 +1,28 @@
+{
+  "name": "eks-prod",
+  "issuer": "https://oidc.eks.us-east-1.amazonaws.com/id/ABC",
+  "serviceAccounts": [
+    {
+      "namespace": "payments",
+      "name": "api",
+      "annotations": {
+        "eks.amazonaws.com/role-arn": "arn:aws:iam::111122223333:role/payments-s3"
+      }
+    },
+    {
+      "namespace": "payments",
+      "name": "worker",
+      "annotations": {
+        "eks.amazonaws.com/role-arn": "arn:aws:iam::111122223333:role/payments-s3"
+      }
+    },
+    {
+      "namespace": "default",
+      "name": "default"
+    },
+    {
+      "namespace": "kube-system",
+      "name": "coredns"
+    }
+  ]
+}

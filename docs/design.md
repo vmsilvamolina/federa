@@ -31,13 +31,20 @@ Nodes:
 - `SPIFFEID` — `spiffe://...`
 - `Issuer` — OIDC issuer URL (cluster, SPIRE OIDC discovery provider, GitHub Actions...)
 - `CloudPrincipal` — AWS IAM role, GCP service account, Azure managed identity / app
-- `Permission` — summarized effective permissions (v0.3)
+- `Permission` — summarized effective permissions (later)
 
 Edges:
 - `ServiceAccount -> Issuer` : `issued-by`
 - `Issuer -> CloudPrincipal` : `can-assume` (evidence: trust policy / federated credential + matched conditions)
 - `CloudPrincipal -> CloudPrincipal` : `can-chain` (role chaining, SA impersonation)
 - `CloudPrincipal -> Permission` : `grants`
+
+Collection shells out to the cloud CLIs instead of linking the SDKs: no
+dependencies, reuses the operator's existing auth, and the snapshot on disk is
+reviewable audit evidence that `scan` can re-analyze offline.
+
+A workload can mint a projected token for **any** audience, so edges are computed
+for every audience accepted anywhere in the snapshot (plus each cloud default).
 
 Key point: the `can-assume` edge is computed from the **trust conditions**, not from
 annotations. Annotations say what the workload *intends* to use; trust policies say
@@ -54,14 +61,17 @@ what *any* token holder from that issuer *can* use.
 | FED005 | medium   | Annotation points to principal whose trust does not allow the SA (broken / stale) |
 | FED006 | high     | Principal reachable from more than N service accounts (blast radius) |
 | FED007 | medium   | Trust accepts an audience owned by another cloud: a token minted for cloud A is replayable against cloud B |
+| FED008 | medium   | Trusted issuer matches no collected cluster (dangling trust or uncollected source) |
 
-FED001–003 and FED007 are implemented for AWS, GCP and Azure (see README for the per-cloud mapping).
+FED001–003 and FED007 are per-principal analyzers implemented for AWS, GCP and Azure.
+FED004–006 and FED008 run on the graph and need cluster snapshots.
 
 ## Roadmap
 
 - **v0.1** (done) — Offline analysis of AWS trust policies, GCP SA IAM policies + WIF providers, Azure federated credentials. FED001–003, FED007. `federa scan` with `-sub` cross-cloud query.
-- **v0.2** — Live collectors: Kubernetes (SAs, annotations, cluster issuer), AWS (IAM roles, OIDC providers, Pod Identity), GCP (SA policies, WIF pools), Azure (managed identities, app registrations). Build the graph; `who-can <principal>` reverse query.
-- **v0.3** — FED004 (shared issuer), FED005 (stale annotation), FED006 (blast radius) from the graph.
+- **v0.2** (done) — `collect` via the cloud CLIs (Kubernetes SAs + issuer, AWS IAM roles, GCP SA policies + WIF providers, Azure managed identities + app registrations). Graph built from snapshot testing every accepted audience. `can-become` / `who-can`. GKE pools scoped to GKE issuers of the same project.
+  - Not yet: EKS Pod Identity associations (not OIDC: `eks:ListPodIdentityAssociations`), multiple AWS accounts with same role names (name collisions in snapshot).
+- **v0.3** (done) — Graph checks FED004 (shared issuer), FED005 (broken/stale annotation), FED006 (blast radius, `-blast-radius`), FED008 (orphan issuer).
 - **v0.4** — SPIRE: read registration entries, map SPIFFE IDs -> SAs -> cloud.
 - **v0.5** — Output: Mermaid/Graphviz, SARIF, Kyverno PolicyReport CRD.
 - Later — Kyverno policy generator to block annotations pointing at over-trusted principals.

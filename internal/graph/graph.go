@@ -1,6 +1,8 @@
 // Package graph holds the identity federation graph model.
 package graph
 
+import "sort"
+
 // NodeKind identifies the type of a node in the identity graph.
 type NodeKind string
 
@@ -28,10 +30,13 @@ type Node struct {
 }
 
 type Edge struct {
-	From     string   `json:"from"`
-	To       string   `json:"to"`
-	Kind     EdgeKind `json:"kind"`
-	Evidence string   `json:"evidence,omitempty"`
+	From      string   `json:"from"`
+	To        string   `json:"to"`
+	Kind      EdgeKind `json:"kind"`
+	Verdict   string   `json:"verdict,omitempty"`
+	Via       string   `json:"via,omitempty"`
+	Audiences []string `json:"audiences,omitempty"`
+	Note      string   `json:"note,omitempty"`
 }
 
 type Graph struct {
@@ -51,6 +56,40 @@ func (g *Graph) AddNode(n Node) {
 
 func (g *Graph) AddEdge(e Edge) {
 	g.Edges = append(g.Edges, e)
+}
+
+// Out returns edges leaving id.
+func (g *Graph) Out(id string) []Edge {
+	var out []Edge
+	for _, e := range g.Edges {
+		if e.From == id {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// In returns edges entering id.
+func (g *Graph) In(id string) []Edge {
+	var out []Edge
+	for _, e := range g.Edges {
+		if e.To == id {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// NodesOfKind returns node IDs of a kind, sorted.
+func (g *Graph) NodesOfKind(k NodeKind) []string {
+	var ids []string
+	for id, n := range g.Nodes {
+		if n.Kind == k {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // Reachable returns every node reachable from start following edges forward.

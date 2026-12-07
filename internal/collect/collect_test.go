@@ -1,0 +1,116 @@
+package collect
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/snapshot"
+)
+
+const issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC"
+
+// fakeCLI answers commands by their joined argv.
+var fakeCLI = map[string]string{
+	"kubectl --context prod get --raw /.well-known/openid-configuration": `{"issuer":"` + issuer + `"}`,
+	"kubectl --context prod get serviceaccounts --all-namespaces -o json": `{"items":[
+		{"metadata":{"namespace":"payments","name":"api","annotations":{"eks.amazonaws.com/role-arn":"arn:aws:iam::1:role/payments-s3","unrelated":"x"}}},
+		{"metadata":{"namespace":"default","name":"default"}}]}`,
+
+	"aws iam list-roles --output json": `{"Roles":[
+		{"RoleName":"payments-s3","Arn":"arn:aws:iam::1:role/payments-s3","AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+			"Principal":{"Federated":"arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC"},"Action":"sts:AssumeRoleWithWebIdentity",
+			"Condition":{"StringEquals":{"oidc.eks.us-east-1.amazonaws.com/id/ABC:sub":"system:serviceaccount:payments:api","oidc.eks.us-east-1.amazonaws.com/id/ABC:aud":"sts.amazonaws.com"}}}]}},
+		{"RoleName":"ec2-role","Arn":"arn:aws:iam::1:role/ec2-role","AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}}]}`,
+
+	"gcloud iam workload-identity-pools list --location=global --project acme --format=json": `[{"name":"projects/123/locations/global/workloadIdentityPools/eks"}]`,
+	"gcloud iam workload-identity-pools providers list --workload-identity-pool=eks --location=global --project acme --format=json": `[
+		{"name":"projects/123/locations/global/workloadIdentityPools/eks/providers/prod","attributeMapping":{"google.subject":"assertion.sub"},
+		 "oidc":{"issuerUri":"` + issuer + `"}}]`,
+	"gcloud iam service-accounts list --project acme --format=json": `[{"email":"bq@acme.iam.gserviceaccount.com"},{"email":"plain@acme.iam.gserviceaccount.com"}]`,
+	"gcloud iam service-accounts get-iam-policy bq@acme.iam.gserviceaccount.com --project acme --format=json": `{"bindings":[{"role":"roles/iam.workloadIdentityUser",
+		"members":["principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/eks/*"]}]}`,
+	"gcloud iam service-accounts get-iam-policy plain@acme.iam.gserviceaccount.com --project acme --format=json": `{"bindings":[{"role":"roles/viewer","members":["user:a@b.c"]}]}`,
+
+	"az identity list --subscription sub1 -o json": `[{"name":"kv-reader","resourceGroup":"rg","clientId":"cid-1"},{"name":"unused","resourceGroup":"rg","clientId":"cid-2"}]`,
+	"az identity federated-credential list --identity-name kv-reader --resource-group rg --subscription sub1 -o json": `[
+		{"name":"eks","issuer":"` + issuer + `","subject":"system:serviceaccount:payments:api","audiences":["api://AzureADTokenExchange"]}]`,
+	"az identity federated-credential list --identity-name unused --resource-group rg --subscription sub1 -o json": `[]`,
+}
+
+func fakeRun(_ context.Context, name string, args ...string) ([]byte, error) {
+	key := name + " " + strings.Join(args, " ")
+	if out, ok := fakeCLI[key]; ok {
+		return []byte(out), nil
+	}
+	return nil, fmt.Errorf("unexpected command: %s", key)
+}
+
+func TestCollectAndGraph(t *testing.T) {
+	dir := t.TempDir()
+	man, err := Collect(context.Background(), Options{
+		Out: dir, K8sContexts: []string{"prod"}, AWSProfiles: []string{""},
+		GCPProjects: []string{"acme"}, AzureSubscriptions: []string{"sub1"}, Run: fakeRun,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(man.Principals); got != 3 {
+		t.Errorf("principals: got %d want 3 (non-federated ones skipped): %+v", got, man.Principals)
+	}
+
+	var files snapshot.Files
+	if err := files.Discover(dir); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := snapshot.Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Clusters) != 1 || snap.Clusters[0].Issuer != issuer {
+		t.Fatalf("cluster not loaded: %+v", snap.Clusters)
+	}
+	if ann := snap.Clusters[0].ServiceAccounts[0].Annotations; len(ann) != 1 {
+		t.Errorf("only federation annotations should be kept: %v", ann)
+	}
+
+	g := snap.Graph()
+	api := snapshot.SAID("prod", "payments", "api")
+	reach := map[string]string{}
+	for _, e := range g.Out(api) {
+		reach[e.To] = e.Verdict
+	}
+	for _, want := range []string{"aws:payments-s3", "gcp:bq@acme.iam.gserviceaccount.com", "azure:kv-reader"} {
+		if reach[want] != string(fed.Allowed) {
+			t.Errorf("payments/api should reach %s, got %v", want, reach)
+		}
+	}
+
+	// default/default only reaches the pool-wide GCP grant.
+	def := g.Out(snapshot.SAID("prod", "default", "default"))
+	if len(def) != 1 || def[0].To != "gcp:bq@acme.iam.gserviceaccount.com" {
+		t.Errorf("default SA edges: %+v", def)
+	}
+
+	who := g.In("gcp:bq@acme.iam.gserviceaccount.com")
+	if len(who) != 2 {
+		t.Errorf("who-can bq: want 2 SAs, got %+v", who)
+	}
+}
+
+func TestCollectContinuesOnError(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Collect(context.Background(), Options{
+		Out: dir, K8sContexts: []string{"missing"}, AzureSubscriptions: []string{"sub1"}, Run: fakeRun,
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("expected error for missing context, got %v", err)
+	}
+	var files snapshot.Files
+	_ = files.Discover(dir)
+	if len(files.Azure) != 1 {
+		t.Errorf("azure should still be collected after k8s failure: %+v", files)
+	}
+}

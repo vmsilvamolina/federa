@@ -1,0 +1,7 @@
+{
+  "name": "eks-dev",
+  "issuer": "https://oidc.eks.us-east-1.amazonaws.com/id/ABC",
+  "serviceAccounts": [
+    {"namespace": "payments", "name": "api"}
+  ]
+}
