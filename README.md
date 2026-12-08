@@ -130,7 +130,7 @@ PolicyReports); `-mode Enforce` denies at admission.
 |--------|----------|-----|
 | `federa-block-overtrusted-principals` | Binding new workloads to a principal whose trust is too broad | Rejects ServiceAccounts annotated (IRSA, GKE, Azure WI) with a principal that has `-block` findings (default `FED001,FED002`: defects in its own trust). |
 | `federa-trusted-annotations-<cluster>` | FED005: annotations that the principal's trust does not accept | Embeds, per cluster, which principals trust each `namespace/serviceaccount` with the default audience; any other annotation value is rejected. |
-| `federa-spiffeid-per-serviceaccount` | FED009 at the source | Rejects `ClusterSPIFFEID`s whose template lacks `.PodSpec.ServiceAccountName` and that have no `podSelector`. Generated when the snapshot has SPIRE data. |
+| `federa-spiffeid-per-serviceaccount` | FED009 at the source | Rejects `ClusterSPIFFEID`s whose template lacks `.PodSpec.ServiceAccountName` and that have no `podSelector`. Generated when the snapshot has SPIRE data, together with the ClusterRole `federa:kyverno:clusterspiffeids`, which lets Kyverno read ClusterSPIFFEIDs (aggregated into its controller roles). |
 
 ```sh
 bin/federa policy snap/ -cluster eks-prod > federa-policies.yaml   # review, commit to GitOps
@@ -147,8 +147,15 @@ Notes:
 - Blocking on `FED006` (blast radius) is opt-in (`-block FED001,FED002,FED006`):
   it is often caused by something else (e.g. a shared issuer), and blocking
   would reject the principal's legitimate users.
+- The ClusterRole is emitted before the policies on purpose: Kyverno checks
+  its permissions once, when a policy is created, so a policy applied before
+  the role stays not-ready until it is recreated.
 - `internal/policy/kyverno_cli_test.go` checks every admission decision against
   `testdata/kyverno/resources.yaml` with the real `kyverno` CLI.
+- `scripts/e2e-kind.sh` runs the same checks in a real cluster: kind, Kyverno
+  1.20 via Helm, the ClusterSPIFFEID CRD, policies in `Enforce` mode. It uses
+  its own kubeconfig and Helm cache and deletes the cluster at the end
+  (`KEEP=1` to keep it).
 
 ## SPIFFE / SPIRE
 

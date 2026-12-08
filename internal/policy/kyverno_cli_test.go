@@ -103,6 +103,9 @@ func TestBlockDefaultsSkipGraphFindings(t *testing.T) {
 func TestEnforceMode(t *testing.T) {
 	res := generate(t, Options{Mode: "Enforce"})
 	for _, p := range res.Policies {
+		if p["kind"] != "ValidatingPolicy" {
+			continue
+		}
 		acts := p["spec"].(obj)["validationActions"].([]string)
 		if len(acts) != 1 || acts[0] != "Deny" {
 			t.Errorf("%v: Enforce must map to Deny, got %v", p["metadata"].(obj)["name"], acts)
@@ -114,10 +117,10 @@ func TestOneAllowlistPolicyPerCluster(t *testing.T) {
 	res := generate(t, Options{})
 	var names []string
 	for _, p := range res.Policies {
-		names = append(names, p["metadata"].(obj)["name"].(string))
+		names = append(names, p["kind"].(string)+"/"+p["metadata"].(obj)["name"].(string))
 	}
 	sort.Strings(names)
-	want := "federa-block-overtrusted-principals,federa-spiffeid-per-serviceaccount,federa-trusted-annotations-eks-dev,federa-trusted-annotations-eks-prod"
+	want := "ClusterRole/federa:kyverno:clusterspiffeids,ValidatingPolicy/federa-block-overtrusted-principals,ValidatingPolicy/federa-spiffeid-per-serviceaccount,ValidatingPolicy/federa-trusted-annotations-eks-dev,ValidatingPolicy/federa-trusted-annotations-eks-prod"
 	if strings.Join(names, ",") != want {
 		t.Errorf("policies: %v", names)
 	}

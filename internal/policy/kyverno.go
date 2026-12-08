@@ -84,6 +84,10 @@ func Kyverno(s *snapshot.Snapshot, g *graph.Graph, findings []fed.Finding, opts 
 		}
 	}
 	if len(s.SPIRE) > 0 {
+		// The ClusterRole goes first: Kyverno checks its permissions once,
+		// when the policy is created, and a policy created before the role
+		// stays not-ready until it is recreated.
+		res.Policies = append([]obj{spireReadRole()}, res.Policies...)
 		res.Policies = append(res.Policies, spiffeIDPerServiceAccount(opts.Mode))
 	}
 	return res
@@ -391,6 +395,31 @@ func spiffeIDPerServiceAccount(mode string) obj {
 				"size(object.spec.?podSelector.?matchLabels.orValue({})) + size(object.spec.?podSelector.?matchExpressions.orValue([])) > 0",
 			"message": "spiffeIDTemplate does not include .PodSpec.ServiceAccountName and spec.podSelector is empty: every selected pod would get the same SPIFFE ID. Add the service account to the template or narrow the podSelector.",
 		}})
+}
+
+// spireReadRole lets Kyverno read ClusterSPIFFEIDs. Without it the SPIRE
+// policy is never ready: Kyverno only watches resources it can list, and
+// its default roles do not cover third-party CRDs. The labels aggregate the
+// rules into Kyverno's own controller ClusterRoles.
+func spireReadRole() obj {
+	return obj{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRole",
+		"metadata": obj{
+			"name": "federa:kyverno:clusterspiffeids",
+			"labels": obj{
+				"app.kubernetes.io/managed-by":                       "federa",
+				"rbac.kyverno.io/aggregate-to-admission-controller":  "true",
+				"rbac.kyverno.io/aggregate-to-background-controller": "true",
+				"rbac.kyverno.io/aggregate-to-reports-controller":    "true",
+			},
+		},
+		"rules": []obj{{
+			"apiGroups": []string{"spire.spiffe.io"},
+			"resources": []string{"clusterspiffeids"},
+			"verbs":     []string{"get", "list", "watch"},
+		}},
+	}
 }
 
 func containsStr(xs []string, v string) bool {

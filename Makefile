@@ -4,7 +4,7 @@ LDFLAGS := -s -w \
 	-X github.com/vmsilvamolina/federa/internal/version.Version=$(VERSION) \
 	-X github.com/vmsilvamolina/federa/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test lint fmt demo images clean
+.PHONY: build test lint fmt demo images e2e clean
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o bin/federa ./cmd/federa
@@ -27,6 +27,10 @@ demo: build
 # Regenerate docs/img (needs dot and mmdc).
 images:
 	scripts/render-examples.sh
+
+# Policies in a real cluster (needs docker, kind, kubectl, helm).
+e2e:
+	scripts/e2e-kind.sh
 
 clean:
 	rm -rf bin dist
