@@ -31,6 +31,7 @@ images:
 # Policies in a real cluster (needs docker, kind, kubectl, helm).
 e2e:
 	scripts/e2e-kind.sh
+	scripts/e2e-collect.sh
 
 clean:
 	rm -rf bin dist

@@ -221,7 +221,7 @@ var Rules = []Rule{
 		"Add an 'aud' condition so tokens minted for other relying parties are rejected.", SevMedium},
 	{FED004, "shared-issuer", "Several clusters share one OIDC issuer",
 		"Give each cluster (or environment) its own issuer and signing key, or a token from dev is accepted wherever prod is trusted.", SevHigh},
-	{FED005, "broken-annotation", "Service account annotation points to a principal that does not trust it",
+	{FED005, "broken-annotation", "Service account annotation points to a principal that does not trust it or no longer exists",
 		"Fix the principal's trust or remove the stale annotation from the service account.", SevMedium},
 	{FED006, "blast-radius", "Principal reachable from too many service accounts or namespaces",
 		"Scope the trust to the workloads that need it; one principal per workload limits the impact of a compromised pod.", SevHigh},

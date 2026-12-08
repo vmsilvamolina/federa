@@ -127,6 +127,35 @@ func TestPolicyReport(t *testing.T) {
 	}
 }
 
+// Policy Reporter drops results that share resource, policy, rule and
+// message unless properties.resultID tells them apart.
+func TestPolicyReportResultIDs(t *testing.T) {
+	same := []fed.Finding{
+		{ID: fed.FED006, Severity: fed.SevHigh, Cloud: fed.AWS, Principal: "a", Message: "reachable from 55 service accounts"},
+		{ID: fed.FED006, Severity: fed.SevHigh, Cloud: fed.Azure, Principal: "b", Message: "reachable from 55 service accounts"},
+	}
+	var buf bytes.Buffer
+	if err := PolicyReport(&buf, same, PolicyReportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var rep struct {
+		Results []struct {
+			Message    string
+			Properties map[string]string
+		}
+	}
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	a, b := rep.Results[0], rep.Results[1]
+	if a.Properties["resultID"] == "" || a.Properties["resultID"] == b.Properties["resultID"] {
+		t.Errorf("resultIDs must be set and distinct: %q %q", a.Properties["resultID"], b.Properties["resultID"])
+	}
+	if a.Message != "aws:a: reachable from 55 service accounts" {
+		t.Errorf("message: %q", a.Message)
+	}
+}
+
 func sampleGraph() *graph.Graph {
 	g := graph.New()
 	g.AddNode(graph.Node{ID: "k8s:eks-prod/payments/api", Kind: graph.KindServiceAccount, Attrs: map[string]string{"cluster": "eks-prod", "namespace": "payments"}})

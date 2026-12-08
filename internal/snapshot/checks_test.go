@@ -131,3 +131,23 @@ func TestAnnotationViaManifest(t *testing.T) {
 		t.Errorf("Azure annotation resolved via manifest should be FED005: %+v", f)
 	}
 }
+
+// An annotation pointing at a principal missing from an account that was
+// collected is stale; one pointing at an account that wasn't is unknown.
+func TestStaleAnnotation(t *testing.T) {
+	s := fixture(t)
+	s.PrincipalIDs = map[string]string{"arn:aws:iam::1:role/s3": "aws:s3"}
+	s.Clusters[2].ServiceAccounts = []ServiceAccount{
+		sa("team-a", "gone", "arn:aws:iam::1:role/deleted"),    // account 1 collected -> FED005
+		sa("team-a", "other", "arn:aws:iam::9:role/elsewhere"), // account 9 not collected -> nothing
+	}
+	var stale []fed.Finding
+	for _, f := range byID(s.GraphFindings(s.Graph(), GraphOptions{}))[fed.FED005] {
+		if f.Resource != nil && f.Resource.Namespace == "team-a" {
+			stale = append(stale, f)
+		}
+	}
+	if len(stale) != 1 || stale[0].Resource.Name != "gone" || !strings.Contains(stale[0].Message, "AWS account 1") {
+		t.Errorf("stale: %+v", stale)
+	}
+}

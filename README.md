@@ -79,7 +79,7 @@ projected token for any audience. The `AUDIENCES` column shows which ones work.
 |---------|------|-----|
 | `scan` | `table` (default), `json` | humans, scripts |
 | `scan` | `sarif` | GitHub code scanning and other SARIF 2.1.0 consumers. Rules carry `security-severity`; results carry a stable fingerprint and point to the snapshot file. |
-| `scan` | `policyreport` | `wgpolicyk8s.io/v1alpha2` `ClusterPolicyReport` for Kyverno / Policy Reporter dashboards (`kubectl apply -f -`). FED005 results reference the ServiceAccount. |
+| `scan` | `policyreport` | `wgpolicyk8s.io/v1alpha2` `ClusterPolicyReport` for Kyverno / Policy Reporter dashboards (`kubectl apply -f -`). FED005 results reference the ServiceAccount. Cloud findings have no Kubernetes resource, so their message starts with `cloud:principal` and `properties.resultID` carries the fingerprint (Policy Reporter otherwise merges results with the same message). |
 | `graph` | `mermaid` (default), `dot`, `json` | Diagrams. Solid edges are `ALLOWED`, dotted/dashed are `CONDITIONAL`. Red edges labelled `<Cloud> token` only work with another cloud's audience (cross-cloud replay); other non-default audiences are labelled `aud ...`. Principals and SPIFFE IDs with high/critical findings are highlighted. |
 
 `scripts/render-examples.sh` regenerates the images in `docs/img` (needs `dot` and `mmdc`).
@@ -190,6 +190,20 @@ Snapshot file `spire/<name>.json`:
 | Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list` |
 | SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json` (defaults: namespace/pod/container `spire-server`, `spire-server-0`, `spire-server`) |
 
+For Kubernetes, the only permission `collect` needs is `list serviceaccounts`
+cluster-wide. Any service account can read the discovery document through the
+default `system:service-account-issuer-discovery` binding:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: federa-reader}
+rules:
+- apiGroups: [""]
+  resources: [serviceaccounts]
+  verbs: [list]
+```
+
 ## Inputs
 
 | Flag | Cloud | Export with |
@@ -218,7 +232,7 @@ Graph checks (need cluster snapshots in `k8s/` or SPIRE snapshots in `spire/`; a
 | ID | Severity | Rule |
 |----|----------|------|
 | FED004 | high | Several clusters share one issuer: a dev token is accepted wherever prod is trusted |
-| FED005 | medium | SA annotation (`eks.amazonaws.com/role-arn`, `iam.gke.io/gcp-service-account`, `azure.workload.identity/client-id`) points to a principal whose trust does not accept the SA with the default audience: broken or stale |
+| FED005 | medium | SA annotation (`eks.amazonaws.com/role-arn`, `iam.gke.io/gcp-service-account`, `azure.workload.identity/client-id`) points to a principal whose trust does not accept the SA with the default audience, or to a principal missing from an AWS account / GCP project that was collected (deleted, or not federated): broken or stale |
 | FED006 | high | Principal reachable from more than `-blast-radius` SAs (default 5) or from more than one namespace |
 | FED008 | medium | Trusted issuer matches no collected cluster or SPIRE server (and is not a known CI issuer): uncollected source, or a dangling trust to a deleted cluster |
 | FED009 | high | SPIRE entry gives a SPIFFE ID to every SA of a namespace (no `k8s:sa` or pod selector), and that ID can become cloud principals |
@@ -241,7 +255,18 @@ make test    # unit tests; policy admission tests run when the kyverno CLI is in
 make lint    # gofmt + go vet
 make demo    # cross-cloud demo on testdata
 make images  # regenerate docs/img (needs dot and mmdc)
+make e2e     # real-cluster tests in kind (needs docker, kind, kubectl, helm)
 ```
+
+`make e2e` runs two scripts. Each creates its own kind cluster, kubeconfig
+and Helm cache under `dist/`, and deletes the cluster at the end (`KEEP=1`
+keeps it):
+
+- `scripts/e2e-kind.sh`: generated policies in `Enforce` mode, 10 admission
+  decisions.
+- `scripts/e2e-collect.sh`: `collect` as a least-privilege service account,
+  `scan` against the cloud fixtures, the ClusterPolicyReport in Policy
+  Reporter, and Kyverno background scans in `Audit` mode.
 
 Releases are built by GoReleaser on `v*` tags (`.goreleaser.yaml`,
 `.github/workflows/release.yml`).

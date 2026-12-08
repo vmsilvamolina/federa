@@ -65,6 +65,35 @@ func (s *Snapshot) sharedIssuers() []fed.Finding {
 	return out
 }
 
+// annotationScope is the AWS account or GCP project an annotation value
+// points into ("" when it can't be told, e.g. Azure client IDs).
+func annotationScope(cloud fed.Cloud, value string) string {
+	switch cloud {
+	case fed.AWS: // arn:aws:iam::123:role/name
+		if p := strings.Split(value, ":"); len(p) >= 6 && p[2] == "iam" && p[4] != "" {
+			return "AWS account " + p[4]
+		}
+	case fed.GCP: // sa@project.iam.gserviceaccount.com
+		if i := strings.LastIndex(value, "@"); i >= 0 && strings.HasSuffix(value, ".iam.gserviceaccount.com") {
+			return "GCP project " + strings.TrimSuffix(value[i+1:], ".iam.gserviceaccount.com")
+		}
+	}
+	return ""
+}
+
+// collectedScopes: accounts and projects that collect read (known from
+// the principal IDs in the manifest).
+func (s *Snapshot) collectedScopes() map[string]bool {
+	m := map[string]bool{}
+	for id, node := range s.PrincipalIDs {
+		cloud := fed.Cloud(node[:strings.Index(node+":", ":")])
+		if sc := annotationScope(cloud, id); sc != "" {
+			m[sc] = true
+		}
+	}
+	return m
+}
+
 // resolveAnnotation maps an annotation value to a principal node ID.
 func (s *Snapshot) resolveAnnotation(g *graph.Graph, cloud fed.Cloud, value string) (string, bool) {
 	if id, ok := s.PrincipalIDs[value]; ok {
@@ -88,6 +117,7 @@ func (s *Snapshot) resolveAnnotation(g *graph.Graph, cloud fed.Cloud, value stri
 // FED005
 func (s *Snapshot) brokenAnnotations(g *graph.Graph) []fed.Finding {
 	var out []fed.Finding
+	collected := s.collectedScopes()
 	for _, c := range s.Clusters {
 		for _, sa := range c.ServiceAccounts {
 			from := SAID(c.Name, sa.Namespace, sa.Name)
@@ -104,7 +134,19 @@ func (s *Snapshot) brokenAnnotations(g *graph.Graph) []fed.Finding {
 				val := sa.Annotations[key]
 				to, ok := s.resolveAnnotation(g, cloud, val)
 				if !ok {
-					continue // principal not in snapshot: nothing to compare against
+					// Unknown principal. If its account or project was
+					// collected, collect kept every federated principal
+					// there: this one is deleted or has no federation.
+					if sc := annotationScope(cloud, val); sc != "" && collected[sc] {
+						out = append(out, fed.Finding{
+							ID: fed.FED005, Severity: fed.SevMedium, Cloud: cloud, Principal: val,
+							Issuer:   c.Issuer,
+							Resource: &fed.Resource{Cluster: c.Name, Kind: "ServiceAccount", Namespace: sa.Namespace, Name: sa.Name},
+							Message: fmt.Sprintf("%s is annotated %s=%s but %s has no such federated principal: deleted, or not set up for federation (stale annotation)",
+								strings.TrimPrefix(from, "k8s:"), key, val, sc),
+						})
+					}
+					continue
 				}
 				if reachesWithDefaultAudience(g, from, to, cloud) {
 					continue

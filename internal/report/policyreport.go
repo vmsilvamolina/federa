@@ -91,10 +91,16 @@ func PolicyReport(w io.Writer, findings []fed.Finding, opts PolicyReportOptions)
 		r := prResult{
 			Source: "federa", Policy: f.ID, Rule: rule.Name,
 			Category: "Workload Identity Federation", Severity: string(f.Severity),
-			Result: "fail", Scored: true, Message: f.Message, Timestamp: ts,
+			Result: "fail", Scored: true, Message: prMessage(f), Timestamp: ts,
 			Properties: map[string]string{
 				"cloud": string(f.Cloud), "principal": f.Principal, "issuer": f.Issuer,
 				"fingerprint": Fingerprint(f), "version": version.Version,
+				// Policy Reporter keys results by resource, policy, rule
+				// and message unless resultID is set. Cloud findings have
+				// no Kubernetes resource and some share a message (two
+				// principals with the same blast radius), so without it
+				// one of them is silently dropped.
+				"resultID": Fingerprint(f),
 			},
 		}
 		if f.Resource != nil {
@@ -110,4 +116,14 @@ func PolicyReport(w io.Writer, findings []fed.Finding, opts PolicyReportOptions)
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(rep)
+}
+
+// prMessage prefixes cloud findings with their principal: report viewers show
+// the message, not the properties, and a finding with no Kubernetes resource
+// would otherwise not say which principal it is about.
+func prMessage(f fed.Finding) string {
+	if f.Resource != nil || f.Principal == "" {
+		return f.Message
+	}
+	return string(f.Cloud) + ":" + f.Principal + ": " + f.Message
 }
