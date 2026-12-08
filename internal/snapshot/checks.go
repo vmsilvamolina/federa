@@ -23,11 +23,12 @@ var annotationCloud = map[string]fed.Cloud{
 	"azure.workload.identity/client-id": fed.Azure,
 }
 
-// GraphFindings runs the checks that need clusters and the identity graph:
-// FED004 (shared issuer), FED005 (broken annotation), FED006 (blast radius)
-// and FED008 (issuer not matching any collected cluster).
+// GraphFindings runs the checks that need clusters or SPIRE and the identity
+// graph: FED004 (shared issuer), FED005 (broken annotation), FED006 (blast
+// radius), FED008 (issuer matching no collected source) and FED009
+// (namespace-wide SPIRE entry that reaches cloud principals).
 func (s *Snapshot) GraphFindings(g *graph.Graph, opts GraphOptions) []fed.Finding {
-	if len(s.Clusters) == 0 {
+	if len(s.Clusters) == 0 && len(s.SPIRE) == 0 {
 		return nil
 	}
 	var out []fed.Finding
@@ -35,6 +36,7 @@ func (s *Snapshot) GraphFindings(g *graph.Graph, opts GraphOptions) []fed.Findin
 	out = append(out, s.brokenAnnotations(g)...)
 	out = append(out, blastRadius(g, opts.BlastRadius)...)
 	out = append(out, s.orphanIssuers()...)
+	out = append(out, s.namespaceWideEntries(g)...)
 	return out
 }
 
@@ -144,17 +146,19 @@ func blastRadius(g *graph.Graph, limit int) []fed.Finding {
 	}
 	var out []fed.Finding
 	for _, id := range g.NodesOfKind(graph.KindCloudPrincipal) {
+		// Count service accounts reaching the principal directly or through
+		// a SPIFFE ID; only fully allowed paths count.
+		seen := map[string]bool{}
 		var sas []string
 		nss := map[string]bool{}
-		for _, e := range g.In(id) {
-			if e.Verdict != string(fed.Allowed) {
+		for _, r := range WhoCan(g, id) {
+			n, ok := g.Nodes[r.Node]
+			if !ok || n.Kind != graph.KindServiceAccount || r.Verdict != string(fed.Allowed) || seen[r.Node] {
 				continue
 			}
-			sas = append(sas, strings.TrimPrefix(e.From, "k8s:"))
-			if n, ok := g.Nodes[e.From]; ok {
-				ns := n.Attrs["cluster"] + "/" + strings.Split(strings.TrimPrefix(n.Attrs["subject"], "system:serviceaccount:"), ":")[0]
-				nss[ns] = true
-			}
+			seen[r.Node] = true
+			sas = append(sas, strings.TrimPrefix(r.Node, "k8s:"))
+			nss[n.Attrs["cluster"]+"/"+n.Attrs["namespace"]] = true
 		}
 		if len(sas) <= limit && len(nss) <= 1 {
 			continue
@@ -183,6 +187,11 @@ func (s *Snapshot) orphanIssuers() []fed.Finding {
 			known[fed.NormalizeIssuer(c.Issuer)] = true
 		}
 	}
+	for _, srv := range s.SPIRE {
+		if srv.Issuer != "" {
+			known[fed.NormalizeIssuer(srv.Issuer)] = true
+		}
+	}
 	seen := map[string]bool{}
 	var out []fed.Finding
 	add := func(cloud fed.Cloud, principal, issuer string) {
@@ -197,7 +206,7 @@ func (s *Snapshot) orphanIssuers() []fed.Finding {
 		seen[key] = true
 		out = append(out, fed.Finding{
 			ID: fed.FED008, Severity: fed.SevMedium, Cloud: cloud, Principal: principal, Issuer: n,
-			Message: "trusted issuer matches no collected cluster: collect it, or remove the trust if the cluster is gone (a dangling self-hosted issuer URL can be re-registered by someone else)",
+			Message: "trusted issuer matches no collected cluster or SPIRE server: collect it, or remove the trust if the cluster is gone (a dangling self-hosted issuer URL can be re-registered by someone else)",
 		})
 	}
 	for _, r := range s.AWS {
@@ -213,6 +222,40 @@ func (s *Snapshot) orphanIssuers() []fed.Finding {
 	for _, id := range s.Azure {
 		for _, c := range id.Credentials {
 			add(fed.Azure, id.Name, c.Issuer)
+		}
+	}
+	return out
+}
+
+// FED009
+func (s *Snapshot) namespaceWideEntries(g *graph.Graph) []fed.Finding {
+	var out []fed.Finding
+	for _, srv := range s.SPIRE {
+		for _, e := range srv.Entries {
+			if e.IsNodeEntry() {
+				continue
+			}
+			sc := e.Scope()
+			if !sc.NamespaceWide() {
+				continue
+			}
+			id := e.SPIFFEID.String()
+			var targets []string
+			for _, r := range CanBecome(g, id) {
+				targets = append(targets, r.Node)
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			scope := "every service account in namespace " + sc.Namespace
+			if sc.Namespace == "" {
+				scope = "every service account in every namespace"
+			}
+			out = append(out, fed.Finding{
+				ID: fed.FED009, Severity: fed.SevHigh, Cloud: fed.SPIFFE, Principal: id, Issuer: fed.NormalizeIssuer(srv.Issuer),
+				Message: fmt.Sprintf("SPIRE entry %s gives this SPIFFE ID to %s (no k8s:sa or pod selector), and it can become %s",
+					e.ID, scope, strings.Join(targets, ", ")),
+			})
 		}
 	}
 	return out

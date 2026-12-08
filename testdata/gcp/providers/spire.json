@@ -1,0 +1,3 @@
+{"name":"projects/123/locations/global/workloadIdentityPools/spire/providers/mesh",
+ "attributeMapping":{"google.subject":"assertion.sub"},
+ "oidc":{"issuerUri":"https://oidc-discovery.acme.example"}}

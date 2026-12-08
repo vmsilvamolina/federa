@@ -6,7 +6,7 @@
 CI OIDC tokens) to the cloud principals they can assume in **AWS, GCP and Azure**,
 and flags over-trusted federation.
 
-Status: v0.2. Live collection through the cloud CLIs + offline analysis and graph queries.
+Status: v0.4. Live collection through the cloud CLIs, SPIRE support, offline analysis and graph queries.
 
 ## Quick start
 
@@ -16,13 +16,15 @@ go build -o bin/federa ./cmd/federa
 # 1. Snapshot live config (read-only; uses your kubectl/aws/gcloud/az auth)
 bin/federa collect -out snap/ \
   --context eks-prod --aws-profile default \
-  --gcp-project acme-prod --azure-subscription acme-prod
+  --gcp-project acme-prod --azure-subscription acme-prod \
+  --spire-context eks-prod --spire-issuer https://oidc-discovery.acme.example
 
 # 2. Findings across all clouds
 bin/federa scan snap/
 
 # 3. Graph queries
 bin/federa can-become snap/ -sa payments/api
+bin/federa can-become snap/ -sa spiffe://acme.example/ns/payments/sa/api
 bin/federa who-can    snap/ -principal gcp:analytics-admin
 
 # Try it on the sample data
@@ -46,12 +48,35 @@ federated credential, so it opens principals in all three clouds.
 |---------|--------------|
 | `collect` | Runs read-only `kubectl`, `aws`, `gcloud`, `az` commands and writes a snapshot directory. Only federated principals are kept. Failures in one source don't stop the others; they're recorded in `_meta/manifest.json`. |
 | `scan` | Findings for every principal. With `-sub` (+ `-issuer`, `-aud`) tests one token against every cloud. |
-| `can-become` | Every cloud principal a Kubernetes service account can become. |
-| `who-can` | Every Kubernetes service account that can become a cloud principal. |
+| `can-become` | Every cloud principal a Kubernetes service account (or SPIFFE ID) can become, directly or through its SPIFFE ID. |
+| `who-can` | Every SPIFFE ID and Kubernetes service account that can become a cloud principal. |
 
 `can-become` and `who-can` test **every audience** some trust accepts, not only the
 cloud default: anyone who can create a pod with a service account can request a
 projected token for any audience. The `AUDIENCES` column shows which ones work.
+
+## SPIFFE / SPIRE
+
+With SPIRE's OIDC Discovery Provider, workloads present JWT-SVIDs
+(`sub=spiffe://td/...`) to cloud federation. federa adds a SPIFFE layer to the graph:
+
+```
+ServiceAccount --attests-as--> SPIFFE ID --can-assume--> cloud principal
+```
+
+- `attests-as` comes from registration entry selectors (`k8s:ns`, `k8s:sa`). Entries
+  with extra selectors (pod labels, image...) give `CONDITIONAL` paths. Node entries
+  and non-Kubernetes entries are ignored for SA matching.
+- The `THROUGH` column of `can-become` / `who-can` shows the SPIFFE ID in the path.
+- A SPIRE snapshot needs the issuer URL (not stored in SPIRE entries) and the kube
+  contexts the server attests (`--spire-cluster`, default `--spire-context`).
+
+Snapshot file `spire/<name>.json`:
+
+```json
+{"name": "mesh", "issuer": "https://oidc-discovery.acme.example", "clusters": ["eks-prod"],
+ "entries": [ ...output of 'spire-server entry show -output json'... ]}
+```
 
 ### What `collect` runs
 
@@ -61,6 +86,7 @@ projected token for any audience. The `AUDIENCES` column shows which ones work.
 | AWS | `aws iam list-roles` |
 | GCP | `gcloud iam workload-identity-pools list` / `providers list`, `gcloud iam service-accounts list` / `get-iam-policy` |
 | Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list` |
+| SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json` (defaults: namespace/pod/container `spire-server`, `spire-server-0`, `spire-server`) |
 
 ## Inputs
 
@@ -71,7 +97,8 @@ projected token for any audience. The `AUDIENCES` column shows which ones work.
 | `--gcp-provider F` | GCP | `gcloud iam workload-identity-pools providers list --workload-identity-pool=P --location=global --format=json` |
 | `--azure F` | Azure | `az identity federated-credential list` / `az ad app federated-credential list` |
 | `--k8s F` | Kubernetes | cluster file as written by `collect` (`name`, `issuer`, `serviceAccounts`) |
-| `DIR` | all | folder with `k8s/`, `aws/`, `gcp/`, `gcp/providers/`, `azure/` |
+| `--spire F` | SPIRE | SPIRE file (`name`, `issuer`, `clusters`, `entries`) |
+| `DIR` | all | folder with `k8s/`, `spire/`, `aws/`, `gcp/`, `gcp/providers/`, `azure/` |
 
 The principal name is the file name without the extension.
 
@@ -84,14 +111,15 @@ The principal name is the file name without the extension.
 | FED003 | medium | no `aud` condition | — (GCP checks the audience by default) | — (audience is required) |
 | FED007 | medium | accepts another cloud's audience | `allowedAudiences` contains another cloud's audience | `audiences` contains another cloud's audience |
 
-Graph checks (need cluster snapshots in `k8s/`; all clouds):
+Graph checks (need cluster snapshots in `k8s/` or SPIRE snapshots in `spire/`; all clouds):
 
 | ID | Severity | Rule |
 |----|----------|------|
 | FED004 | high | Several clusters share one issuer: a dev token is accepted wherever prod is trusted |
 | FED005 | medium | SA annotation (`eks.amazonaws.com/role-arn`, `iam.gke.io/gcp-service-account`, `azure.workload.identity/client-id`) points to a principal whose trust does not accept the SA with the default audience: broken or stale |
 | FED006 | high | Principal reachable from more than `-blast-radius` SAs (default 5) or from more than one namespace |
-| FED008 | medium | Trusted issuer matches no collected cluster (and is not a known CI issuer): uncollected source, or a dangling trust to a deleted cluster |
+| FED008 | medium | Trusted issuer matches no collected cluster or SPIRE server (and is not a known CI issuer): uncollected source, or a dangling trust to a deleted cluster |
+| FED009 | high | SPIRE entry gives a SPIFFE ID to every SA of a namespace (no `k8s:sa` or pod selector), and that ID can become cloud principals |
 
 FED008 is only as good as collection coverage: collect every cluster before acting on it.
 Azure client IDs in FED005 are resolved through `_meta/manifest.json`, so they need a `collect` snapshot.

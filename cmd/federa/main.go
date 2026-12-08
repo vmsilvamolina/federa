@@ -15,7 +15,6 @@ import (
 
 	"github.com/vmsilvamolina/federa/internal/collect"
 	"github.com/vmsilvamolina/federa/internal/fed"
-	"github.com/vmsilvamolina/federa/internal/graph"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
 )
 
@@ -33,9 +32,9 @@ Exit codes: 0 clean, 3 findings / matches, 1 error, 2 usage.
 `
 
 const inputsHelp = `
-Inputs: snapshot DIRs (from 'federa collect' or hand-made, with k8s/, aws/,
-gcp/, gcp/providers/, azure/ subfolders) and/or single files:
-  --k8s F --aws F --gcp F --gcp-provider F --azure F
+Inputs: snapshot DIRs (from 'federa collect' or hand-made, with k8s/, spire/,
+aws/, gcp/, gcp/providers/, azure/ subfolders) and/or single files:
+  --k8s F --spire F --aws F --gcp F --gcp-provider F --azure F
 `
 
 type multiFlag []string
@@ -93,6 +92,7 @@ func (in *inputFlags) register(fl *flag.FlagSet) {
 	fl.Var((*multiFlag)(&in.files.GCP), "gcp", "service account IAM policy file")
 	fl.Var((*multiFlag)(&in.files.GCPProviders), "gcp-provider", "WIF provider(s) file")
 	fl.Var((*multiFlag)(&in.files.Azure), "azure", "federated credentials file")
+	fl.Var((*multiFlag)(&in.files.SPIRE), "spire", "SPIRE snapshot file (issuer + registration entries)")
 }
 
 func (in *inputFlags) load(dirs []string, errOut io.Writer) (*snapshot.Snapshot, bool) {
@@ -138,6 +138,14 @@ func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
 	fl.Var((*multiFlag)(&opts.GCPProjects), "gcp-project", "GCP project ID (repeatable)")
 	fl.Var((*multiFlag)(&opts.AzureSubscriptions), "azure-subscription", "Azure subscription ID or name (repeatable)")
 	fl.BoolVar(&opts.AzureApps, "azure-apps", false, "also scan Entra app registrations (slow in large tenants)")
+	var sp collect.SPIRETarget
+	var spClusters multiFlag
+	fl.StringVar(&sp.Context, "spire-context", "", "kube context where spire-server runs")
+	fl.StringVar(&sp.Issuer, "spire-issuer", "", "SPIRE OIDC Discovery Provider issuer URL (required with --spire-context)")
+	fl.StringVar(&sp.Namespace, "spire-namespace", "spire-server", "spire-server namespace")
+	fl.StringVar(&sp.Pod, "spire-pod", "spire-server-0", "spire-server pod")
+	fl.StringVar(&sp.Container, "spire-container", "spire-server", "spire-server container")
+	fl.Var(&spClusters, "spire-cluster", "kube context attested by this SPIRE server (repeatable; default: --spire-context)")
 	if _, err := parseInterleaved(fl, args); err != nil {
 		return 2
 	}
@@ -145,8 +153,16 @@ func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "-out is required")
 		return 2
 	}
-	if len(opts.K8sContexts)+len(opts.AWSProfiles)+len(opts.GCPProjects)+len(opts.AzureSubscriptions) == 0 {
-		fmt.Fprintln(errOut, "nothing to collect: pass --context, --aws-profile, --gcp-project or --azure-subscription")
+	if sp.Context != "" {
+		if sp.Issuer == "" {
+			fmt.Fprintln(errOut, "--spire-issuer is required with --spire-context")
+			return 2
+		}
+		sp.Clusters = spClusters
+		opts.SPIRE = append(opts.SPIRE, sp)
+	}
+	if len(opts.K8sContexts)+len(opts.AWSProfiles)+len(opts.GCPProjects)+len(opts.AzureSubscriptions)+len(opts.SPIRE) == 0 {
+		fmt.Fprintln(errOut, "nothing to collect: pass --context, --aws-profile, --gcp-project, --azure-subscription or --spire-context")
 		return 2
 	}
 	for i, p := range opts.AWSProfiles {
@@ -226,10 +242,10 @@ func runScan(_ context.Context, args []string, out, errOut io.Writer) int {
 // ---- can-become / who-can ----
 
 func runCanBecome(_ context.Context, args []string, out, errOut io.Writer) int {
-	fl := newFlagSet("can-become", "[DIR...] -sa [CLUSTER/]NAMESPACE/NAME [-o table|json]", errOut)
+	fl := newFlagSet("can-become", "[DIR...] -sa [CLUSTER/]NAMESPACE/NAME|spiffe://... [-o table|json]", errOut)
 	var in inputFlags
 	in.register(fl)
-	ref := fl.String("sa", "", "service account: cluster/ns/name, ns/name or system:serviceaccount:ns:name")
+	ref := fl.String("sa", "", "service account (cluster/ns/name, ns/name, system:serviceaccount:ns:name) or SPIFFE ID")
 	format := fl.String("o", "table", "output: table|json")
 	dirs, err := parseInterleaved(fl, args)
 	if err != nil {
@@ -243,17 +259,17 @@ func runCanBecome(_ context.Context, args []string, out, errOut io.Writer) int {
 	if !ok {
 		return 2
 	}
-	if len(snap.Clusters) == 0 {
-		fmt.Fprintln(errOut, "no cluster snapshots (k8s/): run 'federa collect --context ...' or use 'scan -sub'")
+	if len(snap.Clusters) == 0 && len(snap.SPIRE) == 0 {
+		fmt.Fprintln(errOut, "no cluster (k8s/) or SPIRE (spire/) snapshots: run 'federa collect --context ...' or use 'scan -sub'")
 		return 2
 	}
 	g := snap.Graph()
 	ids := snapshot.ResolveSA(g, *ref)
 	if len(ids) == 0 {
-		fmt.Fprintf(errOut, "service account %q not found\n", *ref)
+		fmt.Fprintf(errOut, "service account or SPIFFE ID %q not found\n", *ref)
 		return 1
 	}
-	return printEdges(out, *format, g, ids, func(id string) []graph.Edge { return g.Out(id) }, "can become", func(e graph.Edge) string { return e.To })
+	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.CanBecome(g, id) }, "can become")
 }
 
 func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
@@ -274,8 +290,8 @@ func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
 	if !ok {
 		return 2
 	}
-	if len(snap.Clusters) == 0 {
-		fmt.Fprintln(errOut, "no cluster snapshots (k8s/): who-can needs the service accounts to test")
+	if len(snap.Clusters) == 0 && len(snap.SPIRE) == 0 {
+		fmt.Fprintln(errOut, "no cluster (k8s/) or SPIRE (spire/) snapshots: who-can needs identities to test")
 		return 2
 	}
 	g := snap.Graph()
@@ -284,26 +300,20 @@ func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "principal %q not found\n", *ref)
 		return 1
 	}
-	return printEdges(out, *format, g, ids, func(id string) []graph.Edge { return g.In(id) }, "can be assumed by", func(e graph.Edge) string { return e.From })
+	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.WhoCan(g, id) }, "can be assumed by")
 }
 
-func printEdges(out io.Writer, format string, g *graph.Graph, ids []string, edges func(string) []graph.Edge, verb string, other func(graph.Edge) string) int {
+func printReach(out io.Writer, format string, ids []string, query func(string) []snapshot.Reach, verb string) int {
 	type result struct {
-		Node  string       `json:"node"`
-		Edges []graph.Edge `json:"edges"`
+		Node    string           `json:"node"`
+		Results []snapshot.Reach `json:"results"`
 	}
 	var results []result
 	matches := 0
 	for _, id := range ids {
-		es := edges(id)
-		sort.SliceStable(es, func(i, j int) bool {
-			if es[i].Verdict != es[j].Verdict {
-				return es[i].Verdict < es[j].Verdict // ALLOWED < CONDITIONAL
-			}
-			return other(es[i]) < other(es[j])
-		})
-		matches += len(es)
-		results = append(results, result{Node: id, Edges: es})
+		rs := query(id)
+		matches += len(rs)
+		results = append(results, result{Node: id, Results: rs})
 	}
 
 	if format == "json" {
@@ -314,14 +324,18 @@ func printEdges(out io.Writer, format string, g *graph.Graph, ids []string, edge
 				fmt.Fprintln(out)
 			}
 			fmt.Fprintf(out, "%s %s:\n", r.Node, verb)
-			if len(r.Edges) == 0 {
+			if len(r.Results) == 0 {
 				fmt.Fprintln(out, "  nothing")
 				continue
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "  VERDICT\tNODE\tAUDIENCES\tVIA\tNOTE")
-			for _, e := range r.Edges {
-				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", e.Verdict, other(e), strings.Join(e.Audiences, ","), e.Via, e.Note)
+			fmt.Fprintln(tw, "  VERDICT\tNODE\tTHROUGH\tAUDIENCES\tVIA\tNOTE")
+			for _, x := range r.Results {
+				through := x.Through
+				if through == "" {
+					through = "-"
+				}
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", x.Verdict, x.Node, through, strings.Join(x.Audiences, ","), x.Via, x.Note)
 			}
 			tw.Flush()
 		}

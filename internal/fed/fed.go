@@ -46,10 +46,17 @@ const (
 	// (deleted cluster or uncollected source; a dangling self-hosted issuer
 	// URL can be taken over).
 	FED008 = "FED008"
+	// FED009: a SPIRE registration entry gives a SPIFFE ID to every service
+	// account of a namespace, and that ID can become cloud principals.
+	FED009 = "FED009"
 )
 
-// K8s is used as the Cloud of findings about clusters and service accounts.
-const K8s Cloud = "k8s"
+// K8s and SPIFFE are used as the Cloud of findings about clusters, service
+// accounts and SPIRE entries.
+const (
+	K8s    Cloud = "k8s"
+	SPIFFE Cloud = "spiffe"
+)
 
 type Finding struct {
 	ID        string   `json:"id"`

@@ -1,0 +1,16 @@
+{
+  "name": "mesh",
+  "issuer": "https://oidc-discovery.acme.example",
+  "clusters": ["eks-prod"],
+  "entries": [
+    {"id": "e-api", "spiffe_id": {"trust_domain": "acme.example", "path": "/ns/payments/sa/api"},
+     "parent_id": {"trust_domain": "acme.example", "path": "/spire/agent/k8s_psat/eks-prod/node-1"},
+     "selectors": [{"type": "k8s", "value": "ns:payments"}, {"type": "k8s", "value": "sa:api"}]},
+    {"id": "e-kube-system", "spiffe_id": {"trust_domain": "acme.example", "path": "/ns/kube-system"},
+     "parent_id": {"trust_domain": "acme.example", "path": "/spire/agent/k8s_psat/eks-prod/node-1"},
+     "selectors": [{"type": "k8s", "value": "ns:kube-system"}]},
+    {"id": "e-node", "spiffe_id": {"trust_domain": "acme.example", "path": "/spire/agent/eks-prod"},
+     "parent_id": {"trust_domain": "acme.example", "path": "/spire/server"},
+     "selectors": [{"type": "k8s_psat", "value": "cluster:eks-prod"}]}
+  ]
+}

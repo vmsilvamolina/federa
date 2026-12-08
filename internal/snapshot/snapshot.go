@@ -8,6 +8,7 @@
 //	gcp/<sa-email>.json          service account IAM policy
 //	gcp/providers/<pool>.json    WIF providers
 //	azure/<identity>.json        federated identity credentials
+//	spire/<server>.json          SPIRE issuer + registration entries
 package snapshot
 
 import (
@@ -24,16 +25,18 @@ import (
 	"github.com/vmsilvamolina/federa/internal/azure"
 	"github.com/vmsilvamolina/federa/internal/fed"
 	"github.com/vmsilvamolina/federa/internal/gcp"
+	"github.com/vmsilvamolina/federa/internal/spire"
 )
 
 // Files lists input files per kind.
 type Files struct {
 	K8s, AWS, GCP, GCPProviders, Azure []string
+	SPIRE                              []string
 	Manifests                          []string
 }
 
 func (f Files) Empty() bool {
-	return len(f.K8s)+len(f.AWS)+len(f.GCP)+len(f.Azure) == 0
+	return len(f.K8s)+len(f.AWS)+len(f.GCP)+len(f.Azure)+len(f.SPIRE) == 0
 }
 
 // Discover adds the files under dir to f, classified by parent folder.
@@ -58,6 +61,8 @@ func (f *Files) Discover(dir string) error {
 			f.AWS = append(f.AWS, p)
 		case parent == "gcp":
 			f.GCP = append(f.GCP, p)
+		case parent == "spire":
+			f.SPIRE = append(f.SPIRE, p)
 		case parent == "azure":
 			f.Azure = append(f.Azure, p)
 		}
@@ -102,6 +107,7 @@ type Snapshot struct {
 	GCP          []GCPServiceAccount
 	GCPProviders []gcp.Provider
 	Azure        []AzureIdentity
+	SPIRE        []spire.Server
 	// PrincipalIDs maps cloud identifiers used in annotations (role ARN,
 	// SA email, client ID) to snapshot principal names. From _meta/manifest.json.
 	PrincipalIDs map[string]string
@@ -192,6 +198,22 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.Azure = append(s.Azure, AzureIdentity{Name: nameOf(p), Credentials: cs})
+		}
+	}
+	for _, p := range f.SPIRE {
+		if b, ok := read(p); ok {
+			srv, err := spire.Parse(b)
+			if err != nil {
+				fail(p, err)
+				continue
+			}
+			if srv.Name == "" {
+				srv.Name = nameOf(p)
+			}
+			if srv.Issuer == "" {
+				fail(p, errors.New("SPIRE snapshot has no issuer (OIDC Discovery Provider URL): its SPIFFE IDs cannot be matched to cloud trusts"))
+			}
+			s.SPIRE = append(s.SPIRE, *srv)
 		}
 	}
 	return s, errors.Join(errs...)

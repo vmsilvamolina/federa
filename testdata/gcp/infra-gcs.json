@@ -1,0 +1,2 @@
+{"bindings":[{"role":"roles/iam.workloadIdentityUser","members":[
+ "principal://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/spire/subject/spiffe://acme.example/ns/kube-system"]}]}

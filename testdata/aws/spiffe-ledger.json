@@ -1,0 +1,6 @@
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+ "Principal":{"Federated":"arn:aws:iam::111122223333:oidc-provider/oidc-discovery.acme.example"},
+ "Action":"sts:AssumeRoleWithWebIdentity",
+ "Condition":{"StringEquals":{
+   "oidc-discovery.acme.example:sub":"spiffe://acme.example/ns/payments/sa/api",
+   "oidc-discovery.acme.example:aud":"sts.amazonaws.com"}}}]}

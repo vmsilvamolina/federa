@@ -20,6 +20,7 @@ const (
 	EdgeIssuedBy  EdgeKind = "issued-by"
 	EdgeCanAssume EdgeKind = "can-assume"
 	EdgeCanChain  EdgeKind = "can-chain"
+	EdgeAttestsAs EdgeKind = "attests-as"
 )
 
 type Node struct {

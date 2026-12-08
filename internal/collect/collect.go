@@ -39,6 +39,20 @@ func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error
 	return stdout.Bytes(), nil
 }
 
+// SPIRETarget locates a SPIRE server running in Kubernetes. Entries are
+// read with `kubectl exec ... spire-server entry show -output json`.
+type SPIRETarget struct {
+	Context   string // kube context where spire-server runs
+	Namespace string // default "spire-server"
+	Pod       string // default "spire-server-0"
+	Container string // default "spire-server"
+	Binary    string // default "/opt/spire/bin/spire-server"
+	Issuer    string // OIDC Discovery Provider issuer URL (required)
+	// Clusters are the kube contexts whose workloads this server attests.
+	// Default: Context.
+	Clusters []string
+}
+
 type Options struct {
 	Out                string
 	K8sContexts        []string
@@ -46,6 +60,7 @@ type Options struct {
 	GCPProjects        []string
 	AzureSubscriptions []string
 	AzureApps          bool // also scan app registrations (slow in large tenants)
+	SPIRE              []SPIRETarget
 	Run                Runner
 	Log                io.Writer
 }
@@ -92,6 +107,9 @@ func Collect(ctx context.Context, opts Options) (*Manifest, error) {
 	}
 	for _, s := range opts.AzureSubscriptions {
 		c.azure(ctx, s)
+	}
+	for _, t := range opts.SPIRE {
+		c.spire(ctx, t)
 	}
 
 	for _, e := range c.errs {
@@ -327,4 +345,39 @@ func (c *collector) azure(ctx context.Context, sub string) {
 		n++
 	}
 	c.logf("  %d app registrations, %d with federated credentials", len(apps), n)
+}
+
+// ---- SPIRE ----
+
+func (c *collector) spire(ctx context.Context, t SPIRETarget) {
+	def := func(v *string, d string) {
+		if *v == "" {
+			*v = d
+		}
+	}
+	def(&t.Namespace, "spire-server")
+	def(&t.Pod, "spire-server-0")
+	def(&t.Container, "spire-server")
+	def(&t.Binary, "/opt/spire/bin/spire-server")
+	if len(t.Clusters) == 0 {
+		t.Clusters = []string{t.Context}
+	}
+	c.logf("spire %s (%s/%s)", t.Context, t.Namespace, t.Pod)
+	c.man.Sources = append(c.man.Sources, "spire:"+t.Context)
+	if t.Issuer == "" {
+		c.fail(fmt.Errorf("spire %s: issuer is required (SPIRE OIDC Discovery Provider URL)", t.Context))
+		return
+	}
+
+	var res struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if !c.run(ctx, &res, "kubectl", "--context", t.Context, "-n", t.Namespace, "exec", t.Pod, "-c", t.Container,
+		"--", t.Binary, "entry", "show", "-output", "json") {
+		return
+	}
+	c.save("spire/"+safe(t.Context)+".json", map[string]any{
+		"name": t.Context, "issuer": t.Issuer, "clusters": t.Clusters, "entries": res.Entries,
+	})
+	c.logf("  %d registration entries", len(res.Entries))
 }

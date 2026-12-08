@@ -34,6 +34,11 @@ var fakeCLI = map[string]string{
 		"members":["principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/eks/*"]}]}`,
 	"gcloud iam service-accounts get-iam-policy plain@acme.iam.gserviceaccount.com --project acme --format=json": `{"bindings":[{"role":"roles/viewer","members":["user:a@b.c"]}]}`,
 
+	"kubectl --context prod -n spire-server exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -output json": `{"entries":[
+		{"id":"e1","spiffe_id":{"trust_domain":"example.org","path":"/ns/payments/sa/api"},
+		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/prod/n1"},
+		 "selectors":[{"type":"k8s","value":"ns:payments"},{"type":"k8s","value":"sa:api"}]}]}`,
+
 	"az identity list --subscription sub1 -o json": `[{"name":"kv-reader","resourceGroup":"rg","clientId":"cid-1"},{"name":"unused","resourceGroup":"rg","clientId":"cid-2"}]`,
 	"az identity federated-credential list --identity-name kv-reader --resource-group rg --subscription sub1 -o json": `[
 		{"name":"eks","issuer":"` + issuer + `","subject":"system:serviceaccount:payments:api","audiences":["api://AzureADTokenExchange"]}]`,
@@ -112,5 +117,39 @@ func TestCollectContinuesOnError(t *testing.T) {
 	_ = files.Discover(dir)
 	if len(files.Azure) != 1 {
 		t.Errorf("azure should still be collected after k8s failure: %+v", files)
+	}
+}
+
+func TestCollectSPIRE(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Collect(context.Background(), Options{
+		Out: dir, K8sContexts: []string{"prod"}, Run: fakeRun,
+		SPIRE: []SPIRETarget{{Context: "prod", Issuer: "https://oidc.spire.example.org"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files snapshot.Files
+	_ = files.Discover(dir)
+	snap, err := snapshot.Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.SPIRE) != 1 || len(snap.SPIRE[0].Entries) != 1 || snap.SPIRE[0].Clusters[0] != "prod" {
+		t.Fatalf("SPIRE snapshot: %+v", snap.SPIRE)
+	}
+	g := snap.Graph()
+	in := g.In("spiffe://example.org/ns/payments/sa/api")
+	if len(in) != 1 || in[0].From != snapshot.SAID("prod", "payments", "api") {
+		t.Errorf("payments/api should attest as its SPIFFE ID: %+v", in)
+	}
+}
+
+func TestCollectSPIRERequiresIssuer(t *testing.T) {
+	_, err := Collect(context.Background(), Options{
+		Out: t.TempDir(), Run: fakeRun, SPIRE: []SPIRETarget{{Context: "prod"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "issuer is required") {
+		t.Errorf("want issuer error, got %v", err)
 	}
 }

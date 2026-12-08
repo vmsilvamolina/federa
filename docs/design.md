@@ -34,6 +34,7 @@ Nodes:
 - `Permission` — summarized effective permissions (later)
 
 Edges:
+- `ServiceAccount -> SPIFFEID` : `attests-as` (SPIRE registration entry selectors)
 - `ServiceAccount -> Issuer` : `issued-by`
 - `Issuer -> CloudPrincipal` : `can-assume` (evidence: trust policy / federated credential + matched conditions)
 - `CloudPrincipal -> CloudPrincipal` : `can-chain` (role chaining, SA impersonation)
@@ -61,10 +62,11 @@ what *any* token holder from that issuer *can* use.
 | FED005 | medium   | Annotation points to principal whose trust does not allow the SA (broken / stale) |
 | FED006 | high     | Principal reachable from more than N service accounts (blast radius) |
 | FED007 | medium   | Trust accepts an audience owned by another cloud: a token minted for cloud A is replayable against cloud B |
-| FED008 | medium   | Trusted issuer matches no collected cluster (dangling trust or uncollected source) |
+| FED008 | medium   | Trusted issuer matches no collected cluster or SPIRE server (dangling trust or uncollected source) |
+| FED009 | high     | SPIRE entry gives a SPIFFE ID to a whole namespace and that ID reaches cloud principals |
 
 FED001–003 and FED007 are per-principal analyzers implemented for AWS, GCP and Azure.
-FED004–006 and FED008 run on the graph and need cluster snapshots.
+FED004–006, FED008 and FED009 run on the graph and need cluster or SPIRE snapshots.
 
 ## Roadmap
 
@@ -72,6 +74,7 @@ FED004–006 and FED008 run on the graph and need cluster snapshots.
 - **v0.2** (done) — `collect` via the cloud CLIs (Kubernetes SAs + issuer, AWS IAM roles, GCP SA policies + WIF providers, Azure managed identities + app registrations). Graph built from snapshot testing every accepted audience. `can-become` / `who-can`. GKE pools scoped to GKE issuers of the same project.
   - Not yet: EKS Pod Identity associations (not OIDC: `eks:ListPodIdentityAssociations`), multiple AWS accounts with same role names (name collisions in snapshot).
 - **v0.3** (done) — Graph checks FED004 (shared issuer), FED005 (broken/stale annotation), FED006 (blast radius, `-blast-radius`), FED008 (orphan issuer).
-- **v0.4** — SPIRE: read registration entries, map SPIFFE IDs -> SAs -> cloud.
+- **v0.4** (done) — SPIRE: registration entries via `kubectl exec ... entry show`, `ServiceAccount -attests-as-> SPIFFE ID -can-assume-> principal`, two-hop `can-become` / `who-can`, FED009.
+  - Not yet: SPIRE federation (`federates_with`, foreign trust domains), ClusterSPIFFEID templates before entries exist, non-Kubernetes attestors (unix, docker, VMs) as identity sources.
 - **v0.5** — Output: Mermaid/Graphviz, SARIF, Kyverno PolicyReport CRD.
 - Later — Kyverno policy generator to block annotations pointing at over-trusted principals.
