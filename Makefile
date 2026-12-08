@@ -32,6 +32,7 @@ images:
 e2e:
 	scripts/e2e-kind.sh
 	scripts/e2e-collect.sh
+	scripts/e2e-spire.sh
 
 clean:
 	rm -rf bin dist

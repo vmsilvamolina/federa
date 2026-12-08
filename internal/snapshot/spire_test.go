@@ -103,3 +103,35 @@ func TestSPIREFindings(t *testing.T) {
 		t.Error("with limit 1, two SAs behind one SPIFFE ID must trigger FED006")
 	}
 }
+
+// Pod-bound entries (spire-controller-manager): one SPIFFE ID on pods of
+// several service accounts is FED009; one per SA is not.
+func TestSharedPodIDs(t *testing.T) {
+	s := spireFixture(t)
+	s.SPIRE[0].Entries = []spire.Entry{
+		spireEntry("p1", "/ns/payments/sa/api", "pod-uid:u1"),
+		spireEntry("p2", "/ns/batch", "pod-uid:u2"),
+		spireEntry("p3", "/ns/batch", "pod-uid:u3"),
+	}
+	s.SPIRE[0].Pods = map[string]spire.Pod{
+		"u1": {Cluster: "mesh", Namespace: "payments", ServiceAccount: "api"},
+		"u2": {Cluster: "mesh", Namespace: "batch", ServiceAccount: "a"},
+		"u3": {Cluster: "mesh", Namespace: "batch", ServiceAccount: "b"},
+	}
+	g := s.Graph()
+	if rs := CanBecome(g, SAID("mesh", "payments", "worker")); len(rs) != 0 {
+		t.Errorf("worker has no pod entry: %+v", rs)
+	}
+	if rs := CanBecome(g, SAID("mesh", "payments", "api")); len(rs) != 1 || rs[0].Verdict != string(fed.Allowed) {
+		t.Errorf("api through its pod entry: %+v", rs)
+	}
+	var f9 []fed.Finding
+	for _, f := range s.GraphFindings(g, GraphOptions{}) {
+		if f.ID == fed.FED009 {
+			f9 = append(f9, f)
+		}
+	}
+	if len(f9) != 1 || f9[0].Principal != "spiffe://example.org/ns/batch" {
+		t.Errorf("FED009: %+v", f9)
+	}
+}

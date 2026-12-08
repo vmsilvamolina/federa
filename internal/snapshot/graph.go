@@ -71,13 +71,13 @@ func (s *Snapshot) Graph() *graph.Graph {
 				}
 			}
 
-			scope := e.Scope()
+			scope := srv.ScopeOf(e)
 			for _, c := range s.Clusters {
 				if !attested[c.Name] {
 					continue
 				}
 				for _, sa := range c.ServiceAccounts {
-					match, exact := scope.Matches(sa.Namespace, sa.Name)
+					match, exact := scope.Matches(c.Name, sa.Namespace, sa.Name)
 					if !match {
 						continue
 					}

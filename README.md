@@ -169,6 +169,13 @@ ServiceAccount --attests-as--> SPIFFE ID --can-assume--> cloud principal
 - `attests-as` comes from registration entry selectors (`k8s:ns`, `k8s:sa`). Entries
   with extra selectors (pod labels, image...) give `CONDITIONAL` paths. Node entries
   and non-Kubernetes entries are ignored for SA matching.
+- spire-controller-manager (what the SPIRE Helm charts install) registers one entry
+  per pod, selected only by `k8s:pod-uid`. `collect` resolves those UIDs to the pod's
+  cluster, namespace and service account by listing pods in the attested clusters,
+  and stores the map under `"pods"`. An entry whose pod is gone selects nothing.
+  With per-pod entries, FED009 fires when one SPIFFE ID is given to pods of more than
+  one service account (a `ClusterSPIFFEID` template without
+  `.PodSpec.ServiceAccountName`).
 - The `THROUGH` column of `can-become` / `who-can` shows the SPIFFE ID in the path.
 - A SPIRE snapshot needs the issuer URL (not stored in SPIRE entries) and the kube
   contexts the server attests (`--spire-cluster`, default `--spire-context`).
@@ -177,7 +184,8 @@ Snapshot file `spire/<name>.json`:
 
 ```json
 {"name": "mesh", "issuer": "https://oidc-discovery.acme.example", "clusters": ["eks-prod"],
- "entries": [ ...output of 'spire-server entry show -output json'... ]}
+ "entries": [ ...output of 'spire-server entry show -output json'... ],
+ "pods": {"<pod uid>": {"cluster": "eks-prod", "namespace": "payments", "serviceAccount": "api"}}}
 ```
 
 ### What `collect` runs
@@ -188,10 +196,11 @@ Snapshot file `spire/<name>.json`:
 | AWS | `aws iam list-roles` |
 | GCP | `gcloud iam workload-identity-pools list` / `providers list`, `gcloud iam service-accounts list` / `get-iam-policy` |
 | Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list` |
-| SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json` (defaults: namespace/pod/container `spire-server`, `spire-server-0`, `spire-server`) |
+| SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json`; with per-pod entries, `kubectl get pods -A` on each attested cluster. Pod `spire-server-0`, container `spire-server`; the namespace is found with `kubectl get pods -A --field-selector metadata.name=spire-server-0` (`spire-mgmt` in the hardened chart quickstart), else `spire-server` |
 
 For Kubernetes, the only permission `collect` needs is `list serviceaccounts`
-cluster-wide. Any service account can read the discovery document through the
+cluster-wide (SPIRE also needs `list pods` and `create pods/exec` in the
+spire-server namespace). Any service account can read the discovery document through the
 default `system:service-account-issuer-discovery` binding:
 
 ```yaml
@@ -258,7 +267,7 @@ make images  # regenerate docs/img (needs dot and mmdc)
 make e2e     # real-cluster tests in kind (needs docker, kind, kubectl, helm)
 ```
 
-`make e2e` runs two scripts. Each creates its own kind cluster, kubeconfig
+`make e2e` runs three scripts. Each creates its own kind cluster, kubeconfig
 and Helm cache under `dist/`, and deletes the cluster at the end (`KEEP=1`
 keeps it):
 
@@ -267,6 +276,9 @@ keeps it):
 - `scripts/e2e-collect.sh`: `collect` as a least-privilege service account,
   `scan` against the cloud fixtures, the ClusterPolicyReport in Policy
   Reporter, and Kyverno background scans in `Audit` mode.
+- `scripts/e2e-spire.sh`: SPIRE from the hardened Helm chart (server, agent,
+  spire-controller-manager, OIDC Discovery Provider); JWT-SVID claims, the
+  discovery document, `collect` with per-pod entries, SPIFFE paths and FED009.
 
 Releases are built by GoReleaser on `v*` tags (`.goreleaser.yaml`,
 `.github/workflows/release.yml`).

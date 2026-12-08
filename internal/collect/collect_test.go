@@ -14,6 +14,25 @@ const issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC"
 
 // fakeCLI answers commands by their joined argv.
 var fakeCLI = map[string]string{
+	// spire-controller-manager style: one entry per pod, selected by pod UID.
+	"kubectl --context cm get --raw /.well-known/openid-configuration": `{"issuer":"https://cm.example"}`,
+	"kubectl --context cm get serviceaccounts --all-namespaces -o json": `{"items":[
+		{"metadata":{"namespace":"batch","name":"a"}},{"metadata":{"namespace":"batch","name":"b"}},{"metadata":{"namespace":"payments","name":"api"}}]}`,
+	"kubectl --context cm get pods --all-namespaces --field-selector metadata.name=spire-server-0 -o jsonpath={.items[*].metadata.namespace}": "spire-mgmt",
+	"kubectl --context cm -n spire-mgmt exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -output json": `{"entries":[
+		{"id":"p1","spiffe_id":{"trust_domain":"example.org","path":"/ns/payments/sa/api"},
+		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/cm/n1"},"selectors":[{"type":"k8s","value":"pod-uid:u1"}]},
+		{"id":"p2","spiffe_id":{"trust_domain":"example.org","path":"/ns/batch"},
+		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/cm/n1"},"selectors":[{"type":"k8s","value":"pod-uid:u2"}]},
+		{"id":"p3","spiffe_id":{"trust_domain":"example.org","path":"/ns/batch"},
+		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/cm/n1"},"selectors":[{"type":"k8s","value":"pod-uid:u3"}]},
+		{"id":"p4","spiffe_id":{"trust_domain":"example.org","path":"/ns/payments/sa/gone"},
+		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/cm/n1"},"selectors":[{"type":"k8s","value":"pod-uid:u-deleted"}]}],"next_page_token":""}`,
+	"kubectl --context cm get pods --all-namespaces -o json": `{"items":[
+		{"metadata":{"uid":"u1","namespace":"payments"},"spec":{"serviceAccountName":"api"}},
+		{"metadata":{"uid":"u2","namespace":"batch"},"spec":{"serviceAccountName":"a"}},
+		{"metadata":{"uid":"u3","namespace":"batch"},"spec":{"serviceAccountName":"b"}},
+		{"metadata":{"uid":"u-other","namespace":"x"},"spec":{}}]}`,
 	"kubectl --context prod get --raw /.well-known/openid-configuration": `{"issuer":"` + issuer + `"}`,
 	"kubectl --context prod get serviceaccounts --all-namespaces -o json": `{"items":[
 		{"metadata":{"namespace":"payments","name":"api","annotations":{"eks.amazonaws.com/role-arn":"arn:aws:iam::1:role/payments-s3","unrelated":"x"}}},
@@ -151,5 +170,41 @@ func TestCollectSPIRERequiresIssuer(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "issuer is required") {
 		t.Errorf("want issuer error, got %v", err)
+	}
+}
+
+// spire-controller-manager entries select only k8s:pod-uid: collect
+// resolves the UIDs through the pods of the attested cluster.
+func TestCollectSPIREPodUIDs(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Collect(context.Background(), Options{
+		Out: dir, K8sContexts: []string{"cm"}, Run: fakeRun,
+		SPIRE: []SPIRETarget{{Context: "cm", Issuer: "https://oidc.spire.example.org"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files snapshot.Files
+	_ = files.Discover(dir)
+	snap, err := snapshot.Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pods := snap.SPIRE[0].Pods; len(pods) != 3 || pods["u1"].ServiceAccount != "api" || pods["u1"].Cluster != "cm" {
+		t.Fatalf("pods: %+v", pods)
+	}
+	g := snap.Graph()
+	in := g.In("spiffe://example.org/ns/payments/sa/api")
+	if len(in) != 1 || in[0].From != snapshot.SAID("cm", "payments", "api") || in[0].Verdict != "ALLOWED" {
+		t.Errorf("payments/api should attest exactly as its SPIFFE ID: %+v", in)
+	}
+	if in := g.In("spiffe://example.org/ns/batch"); len(in) != 2 {
+		t.Errorf("both batch SAs get the namespace ID: %+v", in)
+	}
+	if in := g.In("spiffe://example.org/ns/payments/sa/gone"); len(in) != 0 {
+		t.Errorf("entry of a deleted pod selects nothing: %+v", in)
+	}
+	if out := g.Out(snapshot.SAID("cm", "batch", "a")); len(out) != 1 {
+		t.Errorf("batch/a must only reach its own pod's ID: %+v", out)
 	}
 }

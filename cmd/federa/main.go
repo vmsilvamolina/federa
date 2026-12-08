@@ -154,7 +154,7 @@ func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
 	var spClusters multiFlag
 	fl.StringVar(&sp.Context, "spire-context", "", "kube context where spire-server runs")
 	fl.StringVar(&sp.Issuer, "spire-issuer", "", "SPIRE OIDC Discovery Provider issuer URL (required with --spire-context)")
-	fl.StringVar(&sp.Namespace, "spire-namespace", "spire-server", "spire-server namespace")
+	fl.StringVar(&sp.Namespace, "spire-namespace", "", "spire-server namespace (default: the namespace of the spire-server pod, else spire-server)")
 	fl.StringVar(&sp.Pod, "spire-pod", "spire-server-0", "spire-server pod")
 	fl.StringVar(&sp.Container, "spire-container", "spire-server", "spire-server container")
 	fl.Var(&spClusters, "spire-cluster", "kube context attested by this SPIRE server (repeatable; default: --spire-context)")

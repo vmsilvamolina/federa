@@ -34,22 +34,22 @@ func TestScope(t *testing.T) {
 	s, _ := Parse([]byte(`{"entries":` + entryShow + `}`))
 	e := s.Entries
 
-	if m, x := e[0].Scope().Matches("payments", "api"); !m || !x {
+	if m, x := e[0].Scope().Matches("c", "payments", "api"); !m || !x {
 		t.Error("exact ns+sa entry should match exactly")
 	}
-	if m, _ := e[0].Scope().Matches("payments", "worker"); m {
+	if m, _ := e[0].Scope().Matches("c", "payments", "worker"); m {
 		t.Error("other SA must not match")
 	}
-	if m, x := e[1].Scope().Matches("batch", "anything"); !m || !x || !e[1].Scope().NamespaceWide() {
+	if m, x := e[1].Scope().Matches("c", "batch", "anything"); !m || !x || !e[1].Scope().NamespaceWide() {
 		t.Error("ns-only entry matches every SA in the namespace")
 	}
-	if m, x := e[2].Scope().Matches("web", "default"); !m || x {
+	if m, x := e[2].Scope().Matches("c", "web", "default"); !m || x {
 		t.Error("pod-label entry is a conditional match")
 	}
 	if !e[3].IsNodeEntry() {
 		t.Error("parent /spire/server is a node entry")
 	}
-	if m, _ := e[4].Scope().Matches("any", "any"); m {
+	if m, _ := e[4].Scope().Matches("c", "any", "any"); m {
 		t.Error("unix entry is not a k8s workload")
 	}
 }

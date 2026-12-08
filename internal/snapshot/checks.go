@@ -278,7 +278,7 @@ func (s *Snapshot) namespaceWideEntries(g *graph.Graph) []fed.Finding {
 			if e.IsNodeEntry() {
 				continue
 			}
-			sc := e.Scope()
+			sc := srv.ScopeOf(e)
 			if !sc.NamespaceWide() {
 				continue
 			}
@@ -298,6 +298,28 @@ func (s *Snapshot) namespaceWideEntries(g *graph.Graph) []fed.Finding {
 				ID: fed.FED009, Severity: fed.SevHigh, Cloud: fed.SPIFFE, Principal: id, Issuer: fed.NormalizeIssuer(srv.Issuer),
 				Message: fmt.Sprintf("SPIRE entry %s gives this SPIFFE ID to %s (no k8s:sa or pod selector), and it can become %s",
 					e.ID, scope, strings.Join(targets, ", ")),
+			})
+		}
+		// spire-controller-manager entries are per pod: a namespace-wide
+		// template shows up as one SPIFFE ID on pods of several SAs.
+		shared := srv.SharedPodIDs()
+		ids := make([]string, 0, len(shared))
+		for id := range shared {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			var targets []string
+			for _, r := range CanBecome(g, id) {
+				targets = append(targets, r.Node)
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			out = append(out, fed.Finding{
+				ID: fed.FED009, Severity: fed.SevHigh, Cloud: fed.SPIFFE, Principal: id, Issuer: fed.NormalizeIssuer(srv.Issuer),
+				Message: fmt.Sprintf("SPIRE gives this SPIFFE ID to pods of %d service accounts (%s): its ClusterSPIFFEID template lacks .PodSpec.ServiceAccountName, and it can become %s",
+					len(shared[id]), strings.Join(shared[id], ", "), strings.Join(targets, ", ")),
 			})
 		}
 	}

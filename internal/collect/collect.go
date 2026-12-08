@@ -19,6 +19,7 @@ import (
 	"github.com/vmsilvamolina/federa/internal/aws"
 	"github.com/vmsilvamolina/federa/internal/gcp"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
+	"github.com/vmsilvamolina/federa/internal/spire"
 )
 
 // Runner executes a CLI and returns its stdout.
@@ -43,7 +44,7 @@ func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error
 // read with `kubectl exec ... spire-server entry show -output json`.
 type SPIRETarget struct {
 	Context   string // kube context where spire-server runs
-	Namespace string // default "spire-server"
+	Namespace string // default: where Pod runs (spire-mgmt in the hardened chart quickstart), else "spire-server"
 	Pod       string // default "spire-server-0"
 	Container string // default "spire-server"
 	Binary    string // default "/opt/spire/bin/spire-server"
@@ -355,8 +356,11 @@ func (c *collector) spire(ctx context.Context, t SPIRETarget) {
 			*v = d
 		}
 	}
-	def(&t.Namespace, "spire-server")
 	def(&t.Pod, "spire-server-0")
+	if t.Namespace == "" {
+		t.Namespace = c.findPodNamespace(ctx, t.Context, t.Pod)
+	}
+	def(&t.Namespace, "spire-server")
 	def(&t.Container, "spire-server")
 	def(&t.Binary, "/opt/spire/bin/spire-server")
 	if len(t.Clusters) == 0 {
@@ -376,8 +380,64 @@ func (c *collector) spire(ctx context.Context, t SPIRETarget) {
 		"--", t.Binary, "entry", "show", "-output", "json") {
 		return
 	}
-	c.save("spire/"+safe(t.Context)+".json", map[string]any{
-		"name": t.Context, "issuer": t.Issuer, "clusters": t.Clusters, "entries": res.Entries,
-	})
+	out := map[string]any{"name": t.Context, "issuer": t.Issuer, "clusters": t.Clusters, "entries": res.Entries}
+	var srv spire.Server
+	if b, err := json.Marshal(map[string]any{"entries": res.Entries}); err == nil && json.Unmarshal(b, &srv) == nil {
+		if uids := srv.PodUIDs(); len(uids) > 0 {
+			pods := c.spirePods(ctx, t.Clusters, uids)
+			out["pods"] = pods
+			c.logf("  %d pod-bound entries, %d resolved to service accounts", len(uids), len(pods))
+		}
+	}
+	c.save("spire/"+safe(t.Context)+".json", out)
 	c.logf("  %d registration entries", len(res.Entries))
+}
+
+// findPodNamespace returns the namespace of the only pod named pod, or "".
+func (c *collector) findPodNamespace(ctx context.Context, kctx, pod string) string {
+	out, err := c.opts.Run(ctx, "kubectl", "--context", kctx, "get", "pods", "--all-namespaces",
+		"--field-selector", "metadata.name="+pod, "-o", "jsonpath={.items[*].metadata.namespace}")
+	if err != nil {
+		return ""
+	}
+	if ns := strings.Fields(string(out)); len(ns) == 1 {
+		return ns[0]
+	}
+	return ""
+}
+
+// spirePods resolves the k8s:pod-uid selectors of spire-controller-manager
+// entries to service accounts, reading pods from every attested cluster.
+func (c *collector) spirePods(ctx context.Context, clusters, uids []string) map[string]spire.Pod {
+	want := map[string]bool{}
+	for _, u := range uids {
+		want[u] = true
+	}
+	pods := map[string]spire.Pod{}
+	for _, kctx := range clusters {
+		var list struct {
+			Items []struct {
+				Metadata struct {
+					UID, Namespace string
+				} `json:"metadata"`
+				Spec struct {
+					ServiceAccountName string `json:"serviceAccountName"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if !c.run(ctx, &list, "kubectl", "--context", kctx, "get", "pods", "--all-namespaces", "-o", "json") {
+			continue
+		}
+		for _, p := range list.Items {
+			if !want[p.Metadata.UID] {
+				continue
+			}
+			sa := p.Spec.ServiceAccountName
+			if sa == "" {
+				sa = "default"
+			}
+			pods[p.Metadata.UID] = spire.Pod{Cluster: kctx, Namespace: p.Metadata.Namespace, ServiceAccount: sa}
+		}
+	}
+	return pods
 }
