@@ -149,10 +149,11 @@ func TestMermaid(t *testing.T) {
 	for _, want := range []string{
 		"flowchart LR",
 		`subgraph k8s_eks_prod["cluster eks-prod"]`,
-		`["role#quot;q"]`,              // quotes escaped
-		`-.->|"SPIRE"|`,                // conditional = dotted
-		`-->|"aud sts.amazonaws.com"|`, // non-default audience shown
-		"class ",                       // risky class applied
+		`["role#quot;q"]`,            // quotes escaped
+		`-.->|"SPIRE"|`,              // conditional = dotted
+		`-->|"AWS token"|`,           // AWS audience accepted by GCP = cross-cloud replay
+		"linkStyle 2 stroke:#c0392b", // ...drawn in red
+		"class ",                     // risky class applied
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)

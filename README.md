@@ -6,6 +6,12 @@
 CI OIDC tokens) to the cloud principals they can assume in **AWS, GCP and Azure**,
 and flags over-trusted federation.
 
+![Five service accounts from two clusters can become a GCP admin with a token minted for AWS](docs/img/who-can-analytics-admin.png)
+
+*`federa graph testdata -principal analytics-admin`: five service accounts, one of
+them in the dev cluster, can become a GCP admin by requesting a token with the AWS
+audience. Red edges are cross-cloud token replay.*
+
 Status: v0.5. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output.
 
 ## Quick start
@@ -63,7 +69,9 @@ projected token for any audience. The `AUDIENCES` column shows which ones work.
 | `scan` | `table` (default), `json` | humans, scripts |
 | `scan` | `sarif` | GitHub code scanning and other SARIF 2.1.0 consumers. Rules carry `security-severity`; results carry a stable fingerprint and point to the snapshot file. |
 | `scan` | `policyreport` | `wgpolicyk8s.io/v1alpha2` `ClusterPolicyReport` for Kyverno / Policy Reporter dashboards (`kubectl apply -f -`). FED005 results reference the ServiceAccount. |
-| `graph` | `mermaid` (default), `dot`, `json` | Diagrams. Solid edges are `ALLOWED`, dotted/dashed are `CONDITIONAL`; edges label non-default audiences; principals and SPIFFE IDs with high/critical findings are highlighted. |
+| `graph` | `mermaid` (default), `dot`, `json` | Diagrams. Solid edges are `ALLOWED`, dotted/dashed are `CONDITIONAL`. Red edges labelled `<Cloud> token` only work with another cloud's audience (cross-cloud replay); other non-default audiences are labelled `aud ...`. Principals and SPIFFE IDs with high/critical findings are highlighted. |
+
+`scripts/render-examples.sh` regenerates the images in `docs/img` (needs `dot` and `mmdc`).
 
 `scan -exit-zero` keeps exit code 0 with findings, so CI can upload the report.
 See [docs/examples/github-actions.yml](docs/examples/github-actions.yml).

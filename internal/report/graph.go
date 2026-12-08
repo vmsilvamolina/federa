@@ -41,7 +41,7 @@ func groups(g *graph.Graph) []group {
 		case graph.KindSPIFFEID:
 			key, label = "spiffe", "SPIFFE"
 		case graph.KindCloudPrincipal:
-			key, label = n.Cloud, strings.ToUpper(n.Cloud)
+			key, label = n.Cloud, cloudName(fed.Cloud(n.Cloud))
 		default:
 			key, label = "other", "other"
 		}
@@ -101,27 +101,62 @@ func nodeLabel(g *graph.Graph, id string) string {
 	return id
 }
 
-// edgeLabel shows non-default audiences (the interesting ones) and SPIRE links.
-func edgeLabel(e graph.Edge) string {
+func cloudName(c fed.Cloud) string {
+	switch c {
+	case fed.AWS:
+		return "AWS"
+	case fed.GCP:
+		return "GCP"
+	case fed.Azure:
+		return "Azure"
+	}
+	return string(c)
+}
+
+// edgeStyle describes how an edge is drawn.
+type edgeStyle struct {
+	label      string
+	crossCloud bool // token minted for another cloud is accepted (FED007 in action)
+}
+
+// styleOf labels SPIRE links and edges that only work with a non-default
+// audience. When that audience belongs to another cloud the edge is a
+// cross-cloud token replay and is labelled "<Cloud> token".
+func styleOf(g *graph.Graph, e graph.Edge) edgeStyle {
 	if e.Kind == graph.EdgeAttestsAs {
-		return "SPIRE"
+		return edgeStyle{label: "SPIRE"}
 	}
-	var auds []string
-	for _, a := range e.Audiences {
-		if a != "default" {
-			auds = append(auds, a)
-		}
-	}
-	defaultOK := false
+	var other []string
 	for _, a := range e.Audiences {
 		if a == "default" {
-			defaultOK = true
+			return edgeStyle{} // works with the cloud default: nothing surprising to show
+		}
+		other = append(other, a)
+	}
+	target := fed.Cloud(g.Nodes[e.To].Cloud)
+	var owners, custom []string
+	for _, a := range other {
+		if owner, ok := fed.ForeignAudience(target, a); ok {
+			if name := cloudName(owner) + " token"; !containsStr(owners, name) {
+				owners = append(owners, name)
+			}
+		} else {
+			custom = append(custom, a)
 		}
 	}
-	if defaultOK {
-		return "" // works with the cloud default: nothing surprising to show
+	if len(owners) > 0 {
+		return edgeStyle{label: strings.Join(owners, ", "), crossCloud: true}
 	}
-	return "aud " + strings.Join(auds, ", ")
+	return edgeStyle{label: "aud " + strings.Join(custom, ", ")}
+}
+
+func containsStr(xs []string, v string) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func ids(g *graph.Graph) map[string]string {
@@ -165,16 +200,24 @@ func Mermaid(w io.Writer, g *graph.Graph, opts GraphOptions) error {
 		}
 		b.WriteString("  end\n")
 	}
-	for _, e := range sortedEdges(g) {
+	var cross []string
+	for i, e := range sortedEdges(g) {
 		arrow := "-->"
 		if e.Verdict == string(fed.Conditional) {
 			arrow = "-.->"
 		}
-		if l := edgeLabel(e); l != "" {
-			fmt.Fprintf(&b, "  %s %s|\"%s\"| %s\n", id[e.From], arrow, mermaidText(l), id[e.To])
+		st := styleOf(g, e)
+		if st.crossCloud {
+			cross = append(cross, fmt.Sprint(i))
+		}
+		if st.label != "" {
+			fmt.Fprintf(&b, "  %s %s|\"%s\"| %s\n", id[e.From], arrow, mermaidText(st.label), id[e.To])
 		} else {
 			fmt.Fprintf(&b, "  %s %s %s\n", id[e.From], arrow, id[e.To])
 		}
+	}
+	if len(cross) > 0 {
+		fmt.Fprintf(&b, "  linkStyle %s stroke:#c0392b,stroke-width:2px,color:#c0392b\n", strings.Join(cross, ","))
 	}
 	var risky []string
 	for n := range opts.Risky {
@@ -199,7 +242,7 @@ func dotText(s string) string {
 func DOT(w io.Writer, g *graph.Graph, opts GraphOptions) error {
 	id := ids(g)
 	var b strings.Builder
-	b.WriteString("digraph federa {\n  rankdir=LR;\n  node [shape=box, style=rounded, fontname=\"Helvetica\"];\n  edge [fontname=\"Helvetica\", fontsize=10];\n")
+	b.WriteString("digraph federa {\n  rankdir=LR;\n  graph [fontname=\"Helvetica\"];\n  node [shape=box, style=rounded, fontname=\"Helvetica\"];\n  edge [fontname=\"Helvetica\", fontsize=10];\n")
 	for _, gr := range groups(g) {
 		fmt.Fprintf(&b, "  subgraph cluster_%s {\n    label=\"%s\";\n", gr.id, dotText(gr.label))
 		for _, n := range gr.nodes {
@@ -213,8 +256,12 @@ func DOT(w io.Writer, g *graph.Graph, opts GraphOptions) error {
 	}
 	for _, e := range sortedEdges(g) {
 		var attrs []string
-		if l := edgeLabel(e); l != "" {
-			attrs = append(attrs, fmt.Sprintf("label=\"%s\"", dotText(l)))
+		st := styleOf(g, e)
+		if st.label != "" {
+			attrs = append(attrs, fmt.Sprintf("label=\"%s\"", dotText(st.label)))
+		}
+		if st.crossCloud {
+			attrs = append(attrs, `color="#c0392b"`, `fontcolor="#c0392b"`, "penwidth=2")
 		}
 		if e.Verdict == string(fed.Conditional) {
 			attrs = append(attrs, "style=dashed")
