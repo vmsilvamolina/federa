@@ -80,11 +80,19 @@ func AnalyzeProviders(providers []Provider) []fed.Finding {
 
 // Evaluate tests a token against every federated member of the policy.
 func Evaluate(sa string, p *Policy, providers []Provider, tok fed.Token) []fed.Access {
-	byPool := providersByPool(providers)
+	return EvaluateMembers(sa, p.FederatedMembers(), ProvidersByPool(providers), tok)
+}
+
+// ProvidersByPool groups enabled providers by pool, for EvaluateMembers.
+func ProvidersByPool(providers []Provider) map[string][]Provider { return providersByPool(providers) }
+
+// EvaluateMembers is Evaluate on already extracted members and grouped
+// providers, for callers that evaluate many tokens.
+func EvaluateMembers(sa string, members []BoundMember, byPool map[string][]Provider, tok fed.Token) []fed.Access {
 	ns, ksa, isKSA := fed.KSA(tok.Sub)
 	var out []fed.Access
 
-	for _, m := range p.FederatedMembers() {
+	for _, m := range members {
 		acc := fed.Access{Cloud: fed.GCP, Principal: sa, Via: m.Pool, Verdict: fed.Denied}
 		gke := IsGKEPool(m.Pool)
 		// GKE pools only trust GKE clusters of the same project.

@@ -250,15 +250,125 @@ func (s *Snapshot) Findings() []fed.Finding {
 
 // Evaluate tests one token against every principal in every cloud.
 func (s *Snapshot) Evaluate(tok fed.Token) []fed.Access {
-	var out []fed.Access
+	return s.evaluator().evaluate(tok)
+}
+
+// evaluator holds what Evaluate derives from the snapshot, so evaluating
+// many tokens (Graph: every SA x every audience) parses each trust once and
+// only looks at AWS roles that trust the token's issuer.
+type evaluator struct {
+	s          *Snapshot
+	awsByIss   map[string][]awsTrusts // normalized issuer -> roles trusting it
+	awsAll     []awsTrusts
+	gcpMembers [][]gcp.BoundMember // parallel to s.GCP
+	gcpByPool  map[string][]gcp.Provider
+	gcpByIss   map[string][]int // normalized issuer -> indexes into s.GCP (sorted)
+	gcpAnyIss  []int            // GCP SAs any issuer may reach: GKE pools, pools with no known provider
+	azByIss    map[string][]azCreds
+}
+
+type azCreds struct {
+	name  string
+	creds []azure.Credential
+}
+
+type awsTrusts struct {
+	name   string
+	trusts []aws.FederatedTrust
+}
+
+func (s *Snapshot) evaluator() *evaluator {
+	ev := &evaluator{s: s, awsByIss: map[string][]awsTrusts{}, gcpByPool: gcp.ProvidersByPool(s.GCPProviders)}
 	for _, r := range s.AWS {
-		out = append(out, aws.Evaluate(r.Name, r.Policy, tok)...)
+		ts := r.Policy.FederatedTrusts()
+		ev.awsAll = append(ev.awsAll, awsTrusts{r.Name, ts})
+		byIss := map[string][]aws.FederatedTrust{}
+		for _, ft := range ts {
+			n := fed.NormalizeIssuer(ft.Issuer)
+			byIss[n] = append(byIss[n], ft)
+		}
+		for iss, fts := range byIss {
+			ev.awsByIss[iss] = append(ev.awsByIss[iss], awsTrusts{r.Name, fts})
+		}
 	}
-	for _, sa := range s.GCP {
-		out = append(out, gcp.Evaluate(sa.Name, sa.Policy, s.GCPProviders, tok)...)
+	ev.gcpByIss = map[string][]int{}
+	for i, sa := range s.GCP {
+		members := sa.Policy.FederatedMembers()
+		ev.gcpMembers = append(ev.gcpMembers, members)
+		any, issuers := false, map[string]bool{}
+		for _, m := range members {
+			provs := ev.gcpByPool[m.Pool]
+			if gcp.IsGKEPool(m.Pool) || len(provs) == 0 {
+				any = true
+				break
+			}
+			for _, p := range provs {
+				issuers[fed.NormalizeIssuer(p.Issuer())] = true
+			}
+		}
+		if any {
+			ev.gcpAnyIss = append(ev.gcpAnyIss, i)
+			continue
+		}
+		for iss := range issuers {
+			ev.gcpByIss[iss] = append(ev.gcpByIss[iss], i)
+		}
 	}
+	ev.azByIss = map[string][]azCreds{}
 	for _, id := range s.Azure {
-		out = append(out, azure.Evaluate(id.Name, id.Credentials, tok)...)
+		byIss := map[string][]azure.Credential{}
+		for _, c := range id.Credentials {
+			n := fed.NormalizeIssuer(c.Issuer)
+			byIss[n] = append(byIss[n], c)
+		}
+		for iss, cs := range byIss {
+			ev.azByIss[iss] = append(ev.azByIss[iss], azCreds{id.Name, cs})
+		}
+	}
+	return ev
+}
+
+// gcpCandidates: indexes of the GCP SAs a token from issuer may reach, in
+// snapshot order.
+func (ev *evaluator) gcpCandidates(issuer string) []int {
+	a, b := ev.gcpByIss[issuer], ev.gcpAnyIss
+	out := make([]int, 0, len(a)+len(b))
+	for len(a) > 0 || len(b) > 0 {
+		switch {
+		case len(b) == 0 || len(a) > 0 && a[0] < b[0]:
+			out, a = append(out, a[0]), a[1:]
+		default:
+			out, b = append(out, b[0]), b[1:]
+		}
+	}
+	return out
+}
+
+func (ev *evaluator) evaluate(tok fed.Token) []fed.Access {
+	var out []fed.Access
+	roles := ev.awsAll
+	if tok.Issuer != "" {
+		roles = ev.awsByIss[fed.NormalizeIssuer(tok.Issuer)]
+	}
+	for _, r := range roles {
+		out = append(out, aws.EvaluateTrusts(r.name, r.trusts, tok)...)
+	}
+	if tok.Issuer == "" {
+		for i, sa := range ev.s.GCP {
+			out = append(out, gcp.EvaluateMembers(sa.Name, ev.gcpMembers[i], ev.gcpByPool, tok)...)
+		}
+		for _, id := range ev.s.Azure {
+			out = append(out, azure.Evaluate(id.Name, id.Credentials, tok)...)
+		}
+		return out
+	}
+	iss := fed.NormalizeIssuer(tok.Issuer)
+	for _, i := range ev.gcpCandidates(iss) {
+		sa := ev.s.GCP[i]
+		out = append(out, gcp.EvaluateMembers(sa.Name, ev.gcpMembers[i], ev.gcpByPool, tok)...)
+	}
+	for _, id := range ev.azByIss[iss] {
+		out = append(out, azure.Evaluate(id.name, id.creds, tok)...)
 	}
 	return out
 }

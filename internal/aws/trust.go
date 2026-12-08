@@ -165,12 +165,18 @@ func (ft FederatedTrust) Allows(sub, aud string) bool {
 
 // Evaluate tests a token against every federated trust in the policy.
 func Evaluate(role string, p *TrustPolicy, tok fed.Token) []fed.Access {
+	return EvaluateTrusts(role, p.FederatedTrusts(), tok)
+}
+
+// EvaluateTrusts is Evaluate on already extracted trusts, for callers that
+// evaluate many tokens against one policy.
+func EvaluateTrusts(role string, trusts []FederatedTrust, tok fed.Token) []fed.Access {
 	aud := tok.Aud
 	if aud == "" {
 		aud = fed.DefaultAudience[fed.AWS]
 	}
 	var out []fed.Access
-	for _, ft := range p.FederatedTrusts() {
+	for _, ft := range trusts {
 		if !fed.IssuerMatches(tok.Issuer, ft.Issuer) {
 			continue
 		}

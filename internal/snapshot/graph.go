@@ -6,6 +6,7 @@ import (
 
 	"github.com/vmsilvamolina/federa/internal/fed"
 	"github.com/vmsilvamolina/federa/internal/graph"
+	"github.com/vmsilvamolina/federa/internal/spire"
 )
 
 // SAID is the graph node ID of a Kubernetes service account.
@@ -42,14 +43,38 @@ func (s *Snapshot) Graph() *graph.Graph {
 	}
 
 	auds := s.Audiences()
+	ev := s.evaluator()
 	for _, c := range s.Clusters {
 		for _, sa := range c.ServiceAccounts {
 			from := SAID(c.Name, sa.Namespace, sa.Name)
 			g.AddNode(graph.Node{ID: from, Kind: graph.KindServiceAccount, Attrs: map[string]string{
 				"cluster": c.Name, "namespace": sa.Namespace, "issuer": c.Issuer, "subject": sa.Subject(),
 			}})
-			s.addAssumeEdges(g, from, c.Issuer, sa.Subject(), auds)
+			ev.addAssumeEdges(g, from, c.Issuer, sa.Subject(), auds)
 		}
+	}
+
+	// Service accounts by cluster and namespace, so an entry scoped to a
+	// namespace (or one pod) is only checked against that namespace.
+	byNS := map[string]map[string][]ServiceAccount{}
+	for _, c := range s.Clusters {
+		m := map[string][]ServiceAccount{}
+		for _, sa := range c.ServiceAccounts {
+			m[sa.Namespace] = append(m[sa.Namespace], sa)
+		}
+		byNS[c.Name] = m
+	}
+	candidates := func(cluster string, sc spire.K8sScope) []ServiceAccount {
+		if sc.Namespace != "" {
+			return byNS[cluster][sc.Namespace]
+		}
+		var all []ServiceAccount
+		for _, c := range s.Clusters {
+			if c.Name == cluster {
+				all = c.ServiceAccounts
+			}
+		}
+		return all
 	}
 
 	for _, srv := range s.SPIRE {
@@ -67,16 +92,19 @@ func (s *Snapshot) Graph() *graph.Graph {
 					"server": srv.Name, "issuer": srv.Issuer,
 				}})
 				if srv.Issuer != "" {
-					s.addAssumeEdges(g, id, srv.Issuer, id, auds)
+					ev.addAssumeEdges(g, id, srv.Issuer, id, auds)
 				}
 			}
 
 			scope := srv.ScopeOf(e)
+			if !scope.IsK8s {
+				continue
+			}
 			for _, c := range s.Clusters {
-				if !attested[c.Name] {
+				if !attested[c.Name] || scope.Cluster != "" && scope.Cluster != c.Name {
 					continue
 				}
-				for _, sa := range c.ServiceAccounts {
+				for _, sa := range candidates(c.Name, scope) {
 					match, exact := scope.Matches(c.Name, sa.Namespace, sa.Name)
 					if !match {
 						continue
@@ -97,10 +125,10 @@ func (s *Snapshot) Graph() *graph.Graph {
 
 // addAssumeEdges evaluates a token (issuer, sub) for every audience and adds
 // one can-assume edge per reachable principal, keeping the best verdict.
-func (s *Snapshot) addAssumeEdges(g *graph.Graph, from, issuer, sub string, auds []string) {
+func (ev *evaluator) addAssumeEdges(g *graph.Graph, from, issuer, sub string, auds []string) {
 	best := map[string]*graph.Edge{}
 	for _, aud := range auds {
-		for _, a := range s.Evaluate(fed.Token{Issuer: issuer, Sub: sub, Aud: aud}) {
+		for _, a := range ev.evaluate(fed.Token{Issuer: issuer, Sub: sub, Aud: aud}) {
 			if a.Verdict == fed.Denied {
 				continue
 			}

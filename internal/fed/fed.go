@@ -2,8 +2,8 @@
 package fed
 
 import (
-	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 type Cloud string
@@ -138,13 +138,35 @@ func IssuerMatches(want, have string) bool {
 // Glob implements wildcard matching where '*' matches any sequence
 // (including '/') and '?' one character, as IAM StringLike and Entra
 // claimsMatchingExpression do.
+// Every other character, '[', ']' and '\' included, is literal. Runs once
+// per trust and token, so it allocates nothing.
 func Glob(pattern, s string) bool {
-	const sep = "\x00"
-	p := strings.ReplaceAll(pattern, "/", sep)
-	v := strings.ReplaceAll(s, "/", sep)
-	p = strings.NewReplacer("[", `\[`, "]", `\]`, `\`, `\\`).Replace(p)
-	ok, err := path.Match(p, v)
-	return err == nil && ok
+	pi, vi := 0, 0
+	star, mark := -1, 0 // last '*' in pattern, and the position in s it resumes from
+	for vi < len(s) {
+		_, w := utf8.DecodeRuneInString(s[vi:])
+		switch {
+		case pi < len(pattern) && pattern[pi] == '*':
+			star, mark = pi, vi
+			pi++
+		case pi < len(pattern) && pattern[pi] == '?':
+			pi++
+			vi += w
+		case pi < len(pattern) && pattern[pi] == s[vi]:
+			pi++
+			vi++
+		case star >= 0:
+			_, mw := utf8.DecodeRuneInString(s[mark:])
+			mark += mw
+			pi, vi = star+1, mark
+		default:
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
 }
 
 // HasWildcard reports whether a pattern contains glob metacharacters.

@@ -40,13 +40,16 @@ type Edge struct {
 	Note      string   `json:"note,omitempty"`
 }
 
+// Graph is append-only: add edges with AddEdge so Out and In stay indexed.
 type Graph struct {
 	Nodes map[string]Node `json:"nodes"`
 	Edges []Edge          `json:"edges"`
+
+	out, in map[string][]int // edge indexes by From / To
 }
 
 func New() *Graph {
-	return &Graph{Nodes: map[string]Node{}}
+	return &Graph{Nodes: map[string]Node{}, out: map[string][]int{}, in: map[string][]int{}}
 }
 
 func (g *Graph) AddNode(n Node) {
@@ -56,29 +59,46 @@ func (g *Graph) AddNode(n Node) {
 }
 
 func (g *Graph) AddEdge(e Edge) {
+	g.index()
+	g.out[e.From] = append(g.out[e.From], len(g.Edges))
+	g.in[e.To] = append(g.in[e.To], len(g.Edges))
 	g.Edges = append(g.Edges, e)
 }
 
-// Out returns edges leaving id.
-func (g *Graph) Out(id string) []Edge {
-	var out []Edge
-	for _, e := range g.Edges {
-		if e.From == id {
-			out = append(out, e)
-		}
+// index builds the adjacency maps for a graph not made by New (a literal
+// or one decoded from JSON).
+func (g *Graph) index() {
+	if g.out != nil {
+		return
+	}
+	g.out, g.in = map[string][]int{}, map[string][]int{}
+	for i, e := range g.Edges {
+		g.out[e.From] = append(g.out[e.From], i)
+		g.in[e.To] = append(g.in[e.To], i)
+	}
+}
+
+func (g *Graph) pick(idx []int) []Edge {
+	if len(idx) == 0 {
+		return nil
+	}
+	out := make([]Edge, len(idx))
+	for i, j := range idx {
+		out[i] = g.Edges[j]
 	}
 	return out
 }
 
-// In returns edges entering id.
+// Out returns edges leaving id, in insertion order.
+func (g *Graph) Out(id string) []Edge {
+	g.index()
+	return g.pick(g.out[id])
+}
+
+// In returns edges entering id, in insertion order.
 func (g *Graph) In(id string) []Edge {
-	var out []Edge
-	for _, e := range g.Edges {
-		if e.To == id {
-			out = append(out, e)
-		}
-	}
-	return out
+	g.index()
+	return g.pick(g.in[id])
 }
 
 // NodesOfKind returns node IDs of a kind, sorted.

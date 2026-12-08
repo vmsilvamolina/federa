@@ -280,6 +280,18 @@ keeps it):
   spire-controller-manager, OIDC Discovery Provider); JWT-SVID claims, the
   discovery document, `collect` with per-pod entries, SPIFFE paths and FED009.
 
+Performance, on an Apple Silicon laptop with snapshots from
+`scripts/gen-synthetic.py`:
+
+| Service accounts | Clusters | Cloud principals | SPIRE entries | `scan` | Memory |
+|---|---|---|---|---|---|
+| 3,000 | 3 | 160 | 3,000 | 0.1 s | 17 MB |
+| 9,000 | 3 | 500 | 9,000 | 0.9 s | 36 MB |
+| 20,000 | 5 | 1,600 | 20,000 | 3.8 s | 69 MB |
+| 50,000 | 10 | 3,000 | 50,000 | 8.6 s | 147 MB |
+
+`internal/snapshot/perf_test.go` profiles a large snapshot (see its comment).
+
 Releases are built by GoReleaser on `v*` tags (`.goreleaser.yaml`,
 `.github/workflows/release.yml`).
 
