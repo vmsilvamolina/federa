@@ -9,10 +9,8 @@ import (
 	"path/filepath"
 
 	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/version"
 )
-
-// Version is reported as the tool version in SARIF and PolicyReport.
-var Version = "0.5.0"
 
 const infoURI = "https://github.com/vmsilvamolina/federa"
 
@@ -155,7 +153,7 @@ func SARIF(w io.Writer, findings []fed.Finding, source func(fed.Finding) string)
 		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
 		Version: "2.1.0",
 		Runs: []sarifRun{{
-			Tool:    sarifTool{Driver: sarifDriver{Name: "federa", Version: Version, InformationURI: infoURI, Rules: rules}},
+			Tool:    sarifTool{Driver: sarifDriver{Name: "federa", Version: version.Version, InformationURI: infoURI, Rules: rules}},
 			Results: results,
 		}},
 	}

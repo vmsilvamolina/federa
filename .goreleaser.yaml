@@ -1,0 +1,27 @@
+version: 2
+project_name: federa
+before:
+  hooks:
+    - go mod tidy
+builds:
+  - main: ./cmd/federa
+    binary: federa
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X github.com/vmsilvamolina/federa/internal/version.Version={{ .Version }}
+      - -X github.com/vmsilvamolina/federa/internal/version.Commit={{ .ShortCommit }}
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, README.md]
+checksum:
+  name_template: checksums.txt
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs", "^test", "^chore"]

@@ -18,6 +18,7 @@ import (
 	"github.com/vmsilvamolina/federa/internal/policy"
 	"github.com/vmsilvamolina/federa/internal/report"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
+	"github.com/vmsilvamolina/federa/internal/version"
 )
 
 const usage = `federa — what can this workload become, across clouds?
@@ -29,6 +30,7 @@ Commands:
   who-can     Kubernetes service accounts that can become a cloud principal
   graph       Render the identity graph (Mermaid, Graphviz DOT, JSON)
   policy      Generate Kyverno policies that keep the findings from coming back
+  version     Print the version
 
 Run 'federa <command> -h' for flags.
 
@@ -63,6 +65,10 @@ func main() {
 		"policy":     runPolicy,
 	}
 	name := os.Args[1]
+	if name == "version" || name == "--version" {
+		fmt.Println("federa", version.String())
+		return
+	}
 	if name == "-h" || name == "--help" || name == "help" {
 		fmt.Print(usage)
 		return

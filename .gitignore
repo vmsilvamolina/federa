@@ -1,3 +1,4 @@
 /federa
 /bin/
 *.out
+/dist/

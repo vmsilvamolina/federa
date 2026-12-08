@@ -14,6 +14,16 @@ audience. Red edges are cross-cloud token replay.*
 
 Status: v0.6. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
 
+## Install
+
+```sh
+go install github.com/vmsilvamolina/federa/cmd/federa@latest
+```
+
+Or download a binary from the releases page (Linux, macOS, Windows; amd64 and arm64).
+`collect` uses the CLIs you already have (`kubectl`, `aws`, `gcloud`, `az`); every
+other command works offline on a snapshot.
+
 ## Quick start
 
 ```sh
@@ -215,3 +225,20 @@ extra claims federa does not evaluate), `DENIED` (shown with `-all`).
 Exit codes: `0` clean, `3` findings, `1` error, `2` usage.
 
 Design and roadmap: [docs/design.md](docs/design.md).
+
+## Development
+
+```sh
+make build   # bin/federa with version info
+make test    # unit tests; policy admission tests run when the kyverno CLI is installed
+make lint    # gofmt + go vet
+make demo    # cross-cloud demo on testdata
+make images  # regenerate docs/img (needs dot and mmdc)
+```
+
+Releases are built by GoReleaser on `v*` tags (`.goreleaser.yaml`,
+`.github/workflows/release.yml`).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

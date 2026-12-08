@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/version"
 )
 
 // WGPolicyV1Alpha2 is the PolicyReport API consumed by Kyverno and Policy Reporter.
@@ -93,7 +94,7 @@ func PolicyReport(w io.Writer, findings []fed.Finding, opts PolicyReportOptions)
 			Result: "fail", Scored: true, Message: f.Message, Timestamp: ts,
 			Properties: map[string]string{
 				"cloud": string(f.Cloud), "principal": f.Principal, "issuer": f.Issuer,
-				"fingerprint": Fingerprint(f), "version": Version,
+				"fingerprint": Fingerprint(f), "version": version.Version,
 			},
 		}
 		if f.Resource != nil {
