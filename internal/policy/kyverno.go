@@ -326,6 +326,12 @@ func trustedAnnotations(c snapshot.Cluster, g *graph.Graph, pats map[string][]st
 	var validations []obj
 	for _, cloud := range clouds {
 		key := annotationKey[cloud]
+		// A cloud with no principals in the snapshot was not collected:
+		// an empty allow-list would reject every annotation for it.
+		if !hasCloudPrincipals(g, cloud) {
+			*warn = append(*warn, fmt.Sprintf("cluster %s: no %s principals in the snapshot; %s is not checked", c.Name, cloudName[cloud], key))
+			continue
+		}
 		if cloud == fed.Azure && !hasCloudPatterns(pats, g, fed.Azure) {
 			*warn = append(*warn, fmt.Sprintf("cluster %s: Azure client IDs unknown (needs a 'federa collect' manifest); %s is not checked", c.Name, key))
 			continue
@@ -367,6 +373,15 @@ func celMap(m map[string][]string) string {
 	}
 	b.WriteString("}")
 	return b.String()
+}
+
+func hasCloudPrincipals(g *graph.Graph, cloud fed.Cloud) bool {
+	for _, n := range g.Nodes {
+		if n.Kind == graph.KindCloudPrincipal && fed.Cloud(n.Cloud) == cloud {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCloudPatterns(pats map[string][]string, g *graph.Graph, cloud fed.Cloud) bool {
