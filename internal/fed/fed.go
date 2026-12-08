@@ -65,6 +65,8 @@ type Finding struct {
 	Principal string   `json:"principal"`
 	Issuer    string   `json:"issuer,omitempty"`
 	Message   string   `json:"message"`
+	// Resource is set when the finding is about a Kubernetes object.
+	Resource *Resource `json:"resource,omitempty"`
 }
 
 // Token describes the claims of a federated identity token under test.
@@ -198,4 +200,53 @@ func IsMultiTenantIssuer(issuer string) bool {
 		}
 	}
 	return false
+}
+
+// Rule describes a check for report formats (SARIF, PolicyReport).
+type Rule struct {
+	ID       string
+	Name     string // kebab-case slug
+	Short    string
+	Help     string
+	Severity Severity // default severity
+}
+
+// Rules lists every check, in ID order.
+var Rules = []Rule{
+	{FED001, "unconstrained-subject", "Any identity from the issuer can assume the principal",
+		"Constrain the token subject: an AWS 'sub' condition, a GCP attributeCondition or exact principal, or an exact Entra subject. Multi-tenant issuers (GitHub, GitLab, Terraform Cloud) without a subject condition trust every account on the platform.", SevCritical},
+	{FED002, "broad-subject", "Trust matches a broad set of subjects",
+		"Replace wildcards, namespace-wide or pool-wide grants with the exact subjects that need access.", SevHigh},
+	{FED003, "unrestricted-audience", "Audience is not restricted",
+		"Add an 'aud' condition so tokens minted for other relying parties are rejected.", SevMedium},
+	{FED004, "shared-issuer", "Several clusters share one OIDC issuer",
+		"Give each cluster (or environment) its own issuer and signing key, or a token from dev is accepted wherever prod is trusted.", SevHigh},
+	{FED005, "broken-annotation", "Service account annotation points to a principal that does not trust it",
+		"Fix the principal's trust or remove the stale annotation from the service account.", SevMedium},
+	{FED006, "blast-radius", "Principal reachable from too many service accounts or namespaces",
+		"Scope the trust to the workloads that need it; one principal per workload limits the impact of a compromised pod.", SevHigh},
+	{FED007, "cross-cloud-audience", "Trust accepts an audience owned by another cloud",
+		"Use a cloud-specific audience. Sharing one lets a token minted for one cloud be replayed against another.", SevMedium},
+	{FED008, "orphan-issuer", "Trusted issuer matches no collected cluster or SPIRE server",
+		"Collect the missing source, or remove the trust if the cluster is gone: a dangling self-hosted issuer URL can be re-registered by someone else.", SevMedium},
+	{FED009, "namespace-wide-spiffe-entry", "SPIRE entry gives a cloud-capable SPIFFE ID to a whole namespace",
+		"Add a k8s:sa (or pod) selector to the registration entry so only the intended workload receives the SVID.", SevHigh},
+}
+
+// RuleByID returns the rule for an ID.
+func RuleByID(id string) (Rule, bool) {
+	for _, r := range Rules {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return Rule{}, false
+}
+
+// Resource is the Kubernetes object a finding is about, when there is one.
+type Resource struct {
+	Cluster   string `json:"cluster,omitempty"`
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
 }

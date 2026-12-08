@@ -15,6 +15,7 @@ import (
 
 	"github.com/vmsilvamolina/federa/internal/collect"
 	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/report"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
 )
 
@@ -25,6 +26,7 @@ Commands:
   scan        Report federation findings; with -sub, test one token everywhere
   can-become  Cloud principals a Kubernetes service account can become
   who-can     Kubernetes service accounts that can become a cloud principal
+  graph       Render the identity graph (Mermaid, Graphviz DOT, JSON)
 
 Run 'federa <command> -h' for flags.
 
@@ -55,6 +57,7 @@ func main() {
 		"scan":       runScan,
 		"can-become": runCanBecome,
 		"who-can":    runWhoCan,
+		"graph":      runGraph,
 	}
 	name := os.Args[1]
 	if name == "-h" || name == "--help" || name == "help" {
@@ -190,8 +193,9 @@ func runScan(_ context.Context, args []string, out, errOut io.Writer) int {
 	issuer := fl.String("issuer", "", "token issuer (without it every issuer is assumed)")
 	aud := fl.String("aud", "", "token audience (default: each cloud's default)")
 	all := fl.Bool("all", false, "also list principals the subject cannot become")
-	format := fl.String("o", "table", "output: table|json")
+	format := fl.String("o", "table", "output: table|json|sarif|policyreport")
 	blast := fl.Int("blast-radius", 5, "FED006: max service accounts that may reach one principal")
+	exitZero := fl.Bool("exit-zero", false, "exit 0 even with findings (e.g. to upload SARIF in CI)")
 	dirs, err := parseInterleaved(fl, args)
 	if err != nil {
 		return 2
@@ -215,14 +219,25 @@ func runScan(_ context.Context, args []string, out, errOut io.Writer) int {
 		}
 	}
 
-	if *format == "json" {
+	switch *format {
+	case "sarif":
+		if err := report.SARIF(out, findings, snap.SourceOf); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+	case "policyreport":
+		if err := report.PolicyReport(out, findings, report.PolicyReportOptions{}); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+	case "json":
 		res := map[string]any{"findings": findings}
 		if *sub != "" {
 			res["query"] = tok
 			res["access"] = accesses
 		}
 		writeJSON(out, res)
-	} else {
+	case "table":
 		printFindings(out, findings)
 		if *sub != "" {
 			who := *issuer
@@ -232,8 +247,11 @@ func runScan(_ context.Context, args []string, out, errOut io.Writer) int {
 			fmt.Fprintf(out, "\n%s (%s) can become:\n", *sub, who)
 			printAccesses(out, accesses)
 		}
+	default:
+		fmt.Fprintf(errOut, "unknown output %q\n", *format)
+		return 2
 	}
-	if len(findings) > 0 {
+	if len(findings) > 0 && !*exitZero {
 		return 3
 	}
 	return 0
@@ -342,6 +360,84 @@ func printReach(out io.Writer, format string, ids []string, query func(string) [
 	}
 	if matches > 0 {
 		return 3
+	}
+	return 0
+}
+
+// ---- graph ----
+
+func runGraph(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("graph", "[DIR...] [-sa REF]... [-principal REF]... [-o mermaid|dot|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	var sas, principals multiFlag
+	fl.Var(&sas, "sa", "only paths from this service account or SPIFFE ID (repeatable)")
+	fl.Var(&principals, "principal", "only paths to this cloud principal (repeatable)")
+	format := fl.String("o", "mermaid", "output: mermaid|dot|json")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	if len(sas) > 0 && len(principals) > 0 {
+		fmt.Fprintln(errOut, "use -sa or -principal, not both")
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
+		return 2
+	}
+	full := snap.Graph()
+
+	var seeds []string
+	forward := true
+	for _, r := range sas {
+		ids := snapshot.ResolveSA(full, r)
+		if len(ids) == 0 {
+			fmt.Fprintf(errOut, "service account or SPIFFE ID %q not found\n", r)
+			return 1
+		}
+		seeds = append(seeds, ids...)
+	}
+	for _, r := range principals {
+		ids := snapshot.ResolvePrincipal(full, r)
+		if len(ids) == 0 {
+			fmt.Fprintf(errOut, "principal %q not found\n", r)
+			return 1
+		}
+		seeds = append(seeds, ids...)
+		forward = false
+	}
+	g := snapshot.Subgraph(full, seeds, forward)
+
+	// Highlight principals and SPIFFE IDs with high/critical findings.
+	all := append(snap.Findings(), snap.GraphFindings(full, snapshot.GraphOptions{})...)
+	risky := map[string]bool{}
+	for _, f := range all {
+		if f.Severity != fed.SevCritical && f.Severity != fed.SevHigh {
+			continue
+		}
+		if f.Cloud == fed.SPIFFE {
+			risky[f.Principal] = true
+		} else {
+			risky[snapshot.PrincipalID(f.Cloud, f.Principal)] = true
+		}
+	}
+	opts := report.GraphOptions{Risky: risky}
+
+	switch *format {
+	case "mermaid":
+		err = report.Mermaid(out, g, opts)
+	case "dot":
+		err = report.DOT(out, g, opts)
+	case "json":
+		writeJSON(out, g)
+	default:
+		fmt.Fprintf(errOut, "unknown output %q\n", *format)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
 	}
 	return 0
 }

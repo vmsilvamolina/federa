@@ -267,3 +267,52 @@ func contains(xs []string, v string) bool {
 	}
 	return false
 }
+
+// Subgraph keeps only the edges on paths starting at (forward) or ending at
+// (reverse) the seed nodes, following one SPIFFE hop. With no seeds it
+// returns the graph minus nodes without edges.
+func Subgraph(g *graph.Graph, seeds []string, forward bool) *graph.Graph {
+	out := graph.New()
+	seen := map[string]bool{}
+	addEdge := func(e graph.Edge) {
+		key := e.From + "|" + e.To + "|" + string(e.Kind)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out.AddNode(g.Nodes[e.From])
+		out.AddNode(g.Nodes[e.To])
+		out.AddEdge(e)
+	}
+	if len(seeds) == 0 {
+		for _, e := range g.Edges {
+			addEdge(e)
+		}
+		return out
+	}
+	for _, seed := range seeds {
+		if n, ok := g.Nodes[seed]; ok {
+			out.AddNode(n)
+		}
+		if forward {
+			for _, e := range g.Out(seed) {
+				addEdge(e)
+				if e.Kind == graph.EdgeAttestsAs {
+					for _, e2 := range g.Out(e.To) {
+						addEdge(e2)
+					}
+				}
+			}
+		} else {
+			for _, e := range g.In(seed) {
+				addEdge(e)
+				if g.Nodes[e.From].Kind == graph.KindSPIFFEID {
+					for _, e0 := range g.In(e.From) {
+						addEdge(e0)
+					}
+				}
+			}
+		}
+	}
+	return out
+}

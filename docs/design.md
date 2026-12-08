@@ -76,5 +76,6 @@ FED004–006, FED008 and FED009 run on the graph and need cluster or SPIRE snaps
 - **v0.3** (done) — Graph checks FED004 (shared issuer), FED005 (broken/stale annotation), FED006 (blast radius, `-blast-radius`), FED008 (orphan issuer).
 - **v0.4** (done) — SPIRE: registration entries via `kubectl exec ... entry show`, `ServiceAccount -attests-as-> SPIFFE ID -can-assume-> principal`, two-hop `can-become` / `who-can`, FED009.
   - Not yet: SPIRE federation (`federates_with`, foreign trust domains), ClusterSPIFFEID templates before entries exist, non-Kubernetes attestors (unix, docker, VMs) as identity sources.
-- **v0.5** — Output: Mermaid/Graphviz, SARIF, Kyverno PolicyReport CRD.
+- **v0.5** (done) — Output: SARIF 2.1.0 (rule metadata, `security-severity`, fingerprints, snapshot file locations), `wgpolicyk8s.io/v1alpha2` ClusterPolicyReport, `graph` command with Mermaid / DOT / JSON and focused subgraphs. `scan -exit-zero` for CI.
+  - Not yet: `openreports.io` Reports API (successor of wgpolicyk8s.io), per-namespace PolicyReports for FED005/FED009.
 - Later — Kyverno policy generator to block annotations pointing at over-trusted principals.

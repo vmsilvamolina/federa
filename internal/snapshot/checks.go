@@ -111,7 +111,8 @@ func (s *Snapshot) brokenAnnotations(g *graph.Graph) []fed.Finding {
 				}
 				out = append(out, fed.Finding{
 					ID: fed.FED005, Severity: fed.SevMedium, Cloud: cloud, Principal: strings.TrimPrefix(to, string(cloud)+":"),
-					Issuer: c.Issuer,
+					Issuer:   c.Issuer,
+					Resource: &fed.Resource{Cluster: c.Name, Kind: "ServiceAccount", Namespace: sa.Namespace, Name: sa.Name},
 					Message: fmt.Sprintf("%s is annotated %s=%s but the principal's trust does not accept it: broken workload or stale annotation",
 						strings.TrimPrefix(from, "k8s:"), key, val),
 				})

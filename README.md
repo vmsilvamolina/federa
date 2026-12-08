@@ -6,7 +6,7 @@
 CI OIDC tokens) to the cloud principals they can assume in **AWS, GCP and Azure**,
 and flags over-trusted federation.
 
-Status: v0.4. Live collection through the cloud CLIs, SPIRE support, offline analysis and graph queries.
+Status: v0.5. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output.
 
 ## Quick start
 
@@ -50,10 +50,55 @@ federated credential, so it opens principals in all three clouds.
 | `scan` | Findings for every principal. With `-sub` (+ `-issuer`, `-aud`) tests one token against every cloud. |
 | `can-become` | Every cloud principal a Kubernetes service account (or SPIFFE ID) can become, directly or through its SPIFFE ID. |
 | `who-can` | Every SPIFFE ID and Kubernetes service account that can become a cloud principal. |
+| `graph` | Renders the identity graph as Mermaid, Graphviz DOT or JSON; `-sa` / `-principal` focus it on paths from / to some nodes. |
 
 `can-become` and `who-can` test **every audience** some trust accepts, not only the
 cloud default: anyone who can create a pod with a service account can request a
 projected token for any audience. The `AUDIENCES` column shows which ones work.
+
+## Output formats
+
+| Command | `-o` | Use |
+|---------|------|-----|
+| `scan` | `table` (default), `json` | humans, scripts |
+| `scan` | `sarif` | GitHub code scanning and other SARIF 2.1.0 consumers. Rules carry `security-severity`; results carry a stable fingerprint and point to the snapshot file. |
+| `scan` | `policyreport` | `wgpolicyk8s.io/v1alpha2` `ClusterPolicyReport` for Kyverno / Policy Reporter dashboards (`kubectl apply -f -`). FED005 results reference the ServiceAccount. |
+| `graph` | `mermaid` (default), `dot`, `json` | Diagrams. Solid edges are `ALLOWED`, dotted/dashed are `CONDITIONAL`; edges label non-default audiences; principals and SPIFFE IDs with high/critical findings are highlighted. |
+
+`scan -exit-zero` keeps exit code 0 with findings, so CI can upload the report.
+See [docs/examples/github-actions.yml](docs/examples/github-actions.yml).
+
+```sh
+bin/federa scan snap/ -o policyreport | kubectl apply -f -
+bin/federa graph snap/ -principal gcp:analytics-admin > graph.mmd
+bin/federa graph snap/ -sa payments/api -o dot | dot -Tsvg > graph.svg
+```
+
+Example (`federa graph testdata -principal infra-gcs -principal spiffe-ledger`):
+
+```mermaid
+flowchart LR
+  subgraph k8s_eks_prod["cluster eks-prod"]
+    n3["kube-system/coredns"]
+    n4["payments/api"]
+  end
+  subgraph spiffe["SPIFFE"]
+    n5["spiffe://acme.example/ns/kube-system"]
+    n6["spiffe://acme.example/ns/payments/sa/api"]
+  end
+  subgraph aws["AWS"]
+    n1["spiffe-ledger"]
+  end
+  subgraph gcp["GCP"]
+    n2["infra-gcs"]
+  end
+  n3 -->|"SPIRE"| n5
+  n4 -->|"SPIRE"| n6
+  n5 --> n2
+  n6 --> n1
+  classDef risky fill:#fde2e2,stroke:#c0392b,stroke-width:2px,color:#000
+  class n5 risky
+```
 
 ## SPIFFE / SPIRE
 

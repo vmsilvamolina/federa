@@ -111,6 +111,9 @@ type Snapshot struct {
 	// PrincipalIDs maps cloud identifiers used in annotations (role ARN,
 	// SA email, client ID) to snapshot principal names. From _meta/manifest.json.
 	PrincipalIDs map[string]string
+	// Sources maps "cloud:name" (and "spiffe:<id>", "k8s:<cluster>") to the
+	// file it was loaded from, for report locations.
+	Sources map[string]string
 }
 
 func nameOf(path string) string {
@@ -120,7 +123,7 @@ func nameOf(path string) string {
 // Load reads every file. Unparseable files are reported in the joined error;
 // the rest are still loaded.
 func Load(f Files) (*Snapshot, error) {
-	s := &Snapshot{}
+	s := &Snapshot{Sources: map[string]string{}}
 	var errs []error
 	read := func(p string) ([]byte, bool) {
 		b, err := os.ReadFile(p)
@@ -142,6 +145,7 @@ func Load(f Files) (*Snapshot, error) {
 			if c.Name == "" {
 				c.Name = nameOf(p)
 			}
+			s.Sources["k8s:"+c.Name] = p
 			s.Clusters = append(s.Clusters, c)
 		}
 	}
@@ -168,6 +172,7 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.AWS = append(s.AWS, AWSRole{Name: nameOf(p), Policy: pol})
+			s.Sources["aws:"+nameOf(p)] = p
 		}
 	}
 	for _, p := range f.GCPProviders {
@@ -178,6 +183,9 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.GCPProviders = append(s.GCPProviders, ps...)
+			for _, pv := range ps {
+				s.Sources["gcp:"+pv.Name] = p
+			}
 		}
 	}
 	for _, p := range f.GCP {
@@ -188,6 +196,7 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.GCP = append(s.GCP, GCPServiceAccount{Name: nameOf(p), Policy: pol})
+			s.Sources["gcp:"+nameOf(p)] = p
 		}
 	}
 	for _, p := range f.Azure {
@@ -198,6 +207,7 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.Azure = append(s.Azure, AzureIdentity{Name: nameOf(p), Credentials: cs})
+			s.Sources["azure:"+nameOf(p)] = p
 		}
 	}
 	for _, p := range f.SPIRE {
@@ -214,6 +224,9 @@ func Load(f Files) (*Snapshot, error) {
 				fail(p, errors.New("SPIRE snapshot has no issuer (OIDC Discovery Provider URL): its SPIFFE IDs cannot be matched to cloud trusts"))
 			}
 			s.SPIRE = append(s.SPIRE, *srv)
+			for _, e := range srv.Entries {
+				s.Sources["spiffe:"+e.SPIFFEID.String()] = p
+			}
 		}
 	}
 	return s, errors.Join(errs...)
@@ -302,4 +315,22 @@ func dedupe(fs []fed.Finding) []fed.Finding {
 		}
 	}
 	return out
+}
+
+// SourceOf returns the snapshot file a finding refers to, or "".
+func (s *Snapshot) SourceOf(f fed.Finding) string {
+	if s.Sources == nil {
+		return ""
+	}
+	if f.Resource != nil && f.Cloud == fed.K8s {
+		return s.Sources["k8s:"+f.Resource.Cluster]
+	}
+	switch f.Cloud {
+	case fed.K8s: // FED004: principal is "clusterA,clusterB"
+		return s.Sources["k8s:"+strings.Split(f.Principal, ",")[0]]
+	case fed.SPIFFE:
+		return s.Sources["spiffe:"+f.Principal]
+	default:
+		return s.Sources[string(f.Cloud)+":"+f.Principal]
+	}
 }
