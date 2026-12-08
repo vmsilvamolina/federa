@@ -78,4 +78,5 @@ FED004–006, FED008 and FED009 run on the graph and need cluster or SPIRE snaps
   - Not yet: SPIRE federation (`federates_with`, foreign trust domains), ClusterSPIFFEID templates before entries exist, non-Kubernetes attestors (unix, docker, VMs) as identity sources.
 - **v0.5** (done) — Output: SARIF 2.1.0 (rule metadata, `security-severity`, fingerprints, snapshot file locations), `wgpolicyk8s.io/v1alpha2` ClusterPolicyReport, `graph` command with Mermaid / DOT / JSON and focused subgraphs. `scan -exit-zero` for CI.
   - Not yet: `openreports.io` Reports API (successor of wgpolicyk8s.io), per-namespace PolicyReports for FED005/FED009.
-- Later — Kyverno policy generator to block annotations pointing at over-trusted principals.
+- **v0.6** (done) — `federa policy`: Kyverno `ValidatingPolicy` (CEL) generation. Block annotations to over-trusted principals, per-cluster allowlist of trusted annotations (FED005 at admission), ClusterSPIFFEID per service account (FED009 at the source). Verified with the kyverno CLI 1.20 in tests.
+  - Not yet: `kyverno test` suite published with the policies; Gatekeeper/OPA and ValidatingAdmissionPolicy outputs; an allowlist that tracks new ServiceAccounts without regeneration (needs a controller or `resource.Get` against a federa-managed ConfigMap).

@@ -15,6 +15,7 @@ import (
 
 	"github.com/vmsilvamolina/federa/internal/collect"
 	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/policy"
 	"github.com/vmsilvamolina/federa/internal/report"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
 )
@@ -27,6 +28,7 @@ Commands:
   can-become  Cloud principals a Kubernetes service account can become
   who-can     Kubernetes service accounts that can become a cloud principal
   graph       Render the identity graph (Mermaid, Graphviz DOT, JSON)
+  policy      Generate Kyverno policies that keep the findings from coming back
 
 Run 'federa <command> -h' for flags.
 
@@ -58,6 +60,7 @@ func main() {
 		"can-become": runCanBecome,
 		"who-can":    runWhoCan,
 		"graph":      runGraph,
+		"policy":     runPolicy,
 	}
 	name := os.Args[1]
 	if name == "-h" || name == "--help" || name == "help" {
@@ -441,6 +444,59 @@ func runGraph(_ context.Context, args []string, out, errOut io.Writer) int {
 	}
 	return 0
 }
+
+// ---- policy ----
+
+func runPolicy(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("policy", "[DIR...] [-cluster C]... [-mode Audit|Enforce] [-o yaml|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	var clusters multiFlag
+	fl.Var(&clusters, "cluster", "only generate the allowlist policy for this cluster (repeatable; default all)")
+	mode := fl.String("mode", "Audit", "Audit (report violations) or Enforce (deny at admission)")
+	format := fl.String("o", "yaml", "output: yaml|json")
+	blast := fl.Int("blast-radius", 5, "FED006 threshold (only relevant if -block includes FED006)")
+	block := fl.String("block", "FED001,FED002", "finding IDs that mark a principal as over-trusted")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	if *mode != "Audit" && *mode != "Enforce" {
+		fmt.Fprintln(errOut, "-mode must be Audit or Enforce")
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
+		return 2
+	}
+	g := snap.Graph()
+	findings := append(snap.Findings(), snap.GraphFindings(g, snapshot.GraphOptions{BlastRadius: *blast})...)
+	res := policy.Kyverno(snap, g, findings, policy.Options{Mode: *mode, Clusters: clusters, Block: strings.Split(*block, ",")})
+	for _, w := range res.Warnings {
+		fmt.Fprintln(errOut, "warning:", w)
+	}
+	if len(res.Policies) == 0 {
+		fmt.Fprintln(errOut, "nothing to generate")
+		return 0
+	}
+	switch *format {
+	case "yaml":
+		err = policy.WriteYAML(out, res.Policies)
+	case "json":
+		writeJSON(out, obj{"apiVersion": "v1", "kind": "List", "items": res.Policies})
+	default:
+		fmt.Fprintf(errOut, "unknown output %q\n", *format)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
+	}
+	fmt.Fprintf(errOut, "%d policies generated (mode %s)\n", len(res.Policies), *mode)
+	return 0
+}
+
+type obj = map[string]any
 
 // ---- output helpers ----
 

@@ -12,7 +12,7 @@ and flags over-trusted federation.
 them in the dev cluster, can become a GCP admin by requesting a token with the AWS
 audience. Red edges are cross-cloud token replay.*
 
-Status: v0.5. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output.
+Status: v0.6. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
 
 ## Quick start
 
@@ -57,6 +57,7 @@ federated credential, so it opens principals in all three clouds.
 | `can-become` | Every cloud principal a Kubernetes service account (or SPIFFE ID) can become, directly or through its SPIFFE ID. |
 | `who-can` | Every SPIFFE ID and Kubernetes service account that can become a cloud principal. |
 | `graph` | Renders the identity graph as Mermaid, Graphviz DOT or JSON; `-sa` / `-principal` focus it on paths from / to some nodes. |
+| `policy` | Generates Kyverno `ValidatingPolicy` resources that keep the findings from coming back. |
 
 `can-become` and `who-can` test **every audience** some trust accepts, not only the
 cloud default: anyone who can create a pod with a service account can request a
@@ -107,6 +108,37 @@ flowchart LR
   classDef risky fill:#fde2e2,stroke:#c0392b,stroke-width:2px,color:#000
   class n5 risky
 ```
+
+## Kyverno policies
+
+`federa policy snap/` turns the snapshot into Kyverno `ValidatingPolicy`
+resources (`policies.kyverno.io/v1`, CEL; Kyverno 1.20 no longer executes
+`kyverno.io/v1` ClusterPolicies). Default mode is `Audit` (violations go to
+PolicyReports); `-mode Enforce` denies at admission.
+
+| Policy | Prevents | How |
+|--------|----------|-----|
+| `federa-block-overtrusted-principals` | Binding new workloads to a principal whose trust is too broad | Rejects ServiceAccounts annotated (IRSA, GKE, Azure WI) with a principal that has `-block` findings (default `FED001,FED002`: defects in its own trust). |
+| `federa-trusted-annotations-<cluster>` | FED005: annotations that the principal's trust does not accept | Embeds, per cluster, which principals trust each `namespace/serviceaccount` with the default audience; any other annotation value is rejected. |
+| `federa-spiffeid-per-serviceaccount` | FED009 at the source | Rejects `ClusterSPIFFEID`s whose template lacks `.PodSpec.ServiceAccountName` and that have no `podSelector`. Generated when the snapshot has SPIRE data. |
+
+```sh
+bin/federa policy snap/ -cluster eks-prod > federa-policies.yaml   # review, commit to GitOps
+kubectl apply -f federa-policies.yaml
+```
+
+Notes:
+
+- Exact principal IDs (role ARNs, SA emails, Azure client IDs) come from the
+  `collect` manifest. Without it AWS roles are matched by name in any account,
+  and Azure annotations cannot be checked (federa warns).
+- The allowlist reflects the snapshot: ServiceAccounts created later are not in
+  it. Regenerate after cloud trust changes, and start in `Audit`.
+- Blocking on `FED006` (blast radius) is opt-in (`-block FED001,FED002,FED006`):
+  it is often caused by something else (e.g. a shared issuer), and blocking
+  would reject the principal's legitimate users.
+- `internal/policy/kyverno_cli_test.go` checks every admission decision against
+  `testdata/kyverno/resources.yaml` with the real `kyverno` CLI.
 
 ## SPIFFE / SPIRE
 
