@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# Real-cloud lab: checks federa's predictions against AWS STS and Entra ID by
+# exchanging every token federa reasons about.
+#
+#   scripts/cloud-lab.sh up      public issuer (S3), kind cluster, AWS roles, Azure identities
+#   scripts/cloud-lab.sh spire   point SPIRE_CONTEXT's jwtIssuer at the lab issuer, add SPIFFE principals
+#   scripts/cloud-lab.sh test    collect, scan, and compare can-become with real token exchanges
+#   scripts/cloud-lab.sh down    delete everything and roll SPIRE back
+#
+# Env: AWS_PROFILE_LAB (personal), AWS_REGION_LAB (us-east-1), AZ_SUB (LAB),
+#      AZ_LOCATION (eastus), SPIRE_CONTEXT, SPIRE_NAMESPACE (spire-mgmt),
+#      SPIRE_RELEASE (spire), SPIFFE_ID (SPIFFE ID the SPIFFE principals trust).
+#
+# Every cloud resource is named federa-lab-* and tagged federa-lab=true. The
+# IAM roles have no permission policies and the managed identities no role
+# assignments: obtaining their credentials grants nothing. The bucket serves
+# only the issuers' discovery documents and public keys.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+OUT=$PWD/dist/cloud-lab
+STATE=$OUT/state.env
+mkdir -p "$OUT"
+AWSP=${AWS_PROFILE_LAB:-personal}
+REGION=${AWS_REGION_LAB:-us-east-1}
+AZ_SUB=${AZ_SUB:-LAB}
+LOC=${AZ_LOCATION:-eastus}
+RG=federa-lab
+CLUSTER=federa-cloud
+KCTX=kind-$CLUSTER
+KCFG=$OUT/kubeconfig
+SPIRE_NS=${SPIRE_NAMESPACE:-spire-mgmt}
+SPIRE_RELEASE=${SPIRE_RELEASE:-spire}
+AZ_AUD=api://AzureADTokenExchange
+AWS_AUD=sts.amazonaws.com
+
+# shellcheck disable=SC1090
+[[ -f $STATE ]] && source "$STATE"
+save() { printf -v "$1" '%s' "$2"; printf '%s=%q\n' "$1" "$2" >>"$STATE"; }
+die() { echo "error: $*" >&2; exit 1; }
+awsc() { aws --profile "$AWSP" --region "$REGION" "$@"; }
+azc() { az "$@" --subscription "$AZ_SUB"; }
+kk() { kubectl --kubeconfig "$KCFG" --context "$KCTX" "$@"; }
+sk() { kubectl --context "$SPIRE_CONTEXT" -n "$SPIRE_NS" "$@"; }
+helmk() { helm --kube-context "$SPIRE_CONTEXT" -n "$SPIRE_NS" "$@"; }
+
+issuers() {
+  [[ -n ${BUCKET:-} ]] || die "no lab state; run up first"
+  BASE=https://$BUCKET.s3.$REGION.amazonaws.com
+  KIND_ISS=$BASE/kind
+  SPIRE_ISS=$BASE/spire
+  KIND_HOST=${KIND_ISS#https://}
+  SPIRE_HOST=${SPIRE_ISS#https://}
+}
+
+accounts() {
+  ACCOUNT=$(awsc sts get-caller-identity --query Account --output text)
+  TENANT=$(az account show --subscription "$AZ_SUB" --query tenantId -o tsv)
+}
+
+# publish PREFIX ISSUER JWKS: discovery document and keys under s3://BUCKET/PREFIX/.
+publish() {
+  local d
+  d=$(mktemp -d "$OUT/pub.XXXXXX")
+  printf '{"issuer":"%s","jwks_uri":"%s/keys","response_types_supported":["id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256","ES256","ES384"]}\n' "$2" "$2" >"$d/oidc"
+  printf '%s\n' "$3" >"$d/keys"
+  awsc s3 cp "$d/oidc" "s3://$BUCKET/$1/.well-known/openid-configuration" --content-type application/json --cache-control max-age=60 >/dev/null
+  awsc s3 cp "$d/keys" "s3://$BUCKET/$1/keys" --content-type application/json --cache-control max-age=60 >/dev/null
+  curl -fsS "$2/.well-known/openid-configuration" >/dev/null || die "$2 discovery not publicly readable"
+  echo "  published $2 ($(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["keys"]))' <"$d/keys") keys)"
+}
+
+# provider ISSUER CLIENT_ID...: IAM OIDC provider ARN, created if missing.
+provider() {
+  local arn=arn:aws:iam::$ACCOUNT:oidc-provider/${1#https://}
+  if ! awsc iam get-open-id-connect-provider --open-id-connect-provider-arn "$arn" >/dev/null 2>&1; then
+    awsc iam create-open-id-connect-provider --url "$1" --client-id-list "${@:2}" \
+      --tags Key=federa-lab,Value=true >/dev/null
+  fi
+  echo "$arn"
+}
+
+# role NAME TRUST_JSON: create or update a role with no permissions.
+role() {
+  if awsc iam get-role --role-name "$1" >/dev/null 2>&1; then
+    awsc iam update-assume-role-policy --role-name "$1" --policy-document "$2"
+  else
+    awsc iam create-role --role-name "$1" --assume-role-policy-document "$2" \
+      --description "federa cloud lab; no permissions" --tags Key=federa-lab,Value=true >/dev/null
+  fi
+  echo "  aws role $1"
+}
+
+trustdoc() { # PROVIDER_ARN OPERATOR CONDITIONS_JSON
+  printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"%s"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"%s":%s}}]}' "$1" "$2" "$3"
+}
+
+uami() { # NAME -> client ID
+  azc identity create -g "$RG" -n "$1" -l "$LOC" --tags federa-lab=true --query clientId -o tsv
+}
+
+fic() { # IDENTITY NAME ISSUER SUBJECT
+  azc identity federated-credential create -g "$RG" --identity-name "$1" -n "$2" \
+    --issuer "$3" --subject "$4" --audiences "$AZ_AUD" >/dev/null
+  echo "  azure $1 <- $4"
+}
+
+cmd_up() {
+  [[ -n ${BUCKET:-} ]] || save BUCKET "federa-lab-oidc-$(openssl rand -hex 4)"
+  issuers
+  accounts
+
+  echo "== S3 issuer bucket $BUCKET"
+  if ! awsc s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+    if [[ $REGION == us-east-1 ]]; then
+      awsc s3api create-bucket --bucket "$BUCKET" >/dev/null
+    else
+      awsc s3api create-bucket --bucket "$BUCKET" --create-bucket-configuration "LocationConstraint=$REGION" >/dev/null
+    fi
+    awsc s3api put-bucket-tagging --bucket "$BUCKET" --tagging 'TagSet=[{Key=federa-lab,Value=true}]'
+    awsc s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+      BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=false,RestrictPublicBuckets=false
+    awsc s3api put-bucket-policy --bucket "$BUCKET" --policy "$(printf '{"Version":"2012-10-17","Statement":[{"Sid":"PublicOIDCDiscovery","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":["arn:aws:s3:::%s/kind/*","arn:aws:s3:::%s/spire/*"]}]}' "$BUCKET" "$BUCKET")"
+  fi
+
+  echo "== kind cluster $CLUSTER (issuer $KIND_ISS)"
+  if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+    kind create cluster --name "$CLUSTER" --kubeconfig "$KCFG" --wait 180s --config - <<EOF
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+      - name: service-account-issuer
+        value: $KIND_ISS
+      - name: service-account-jwks-uri
+        value: $KIND_ISS/keys
+EOF
+  fi
+  publish kind "$KIND_ISS" "$(kk get --raw /openid/v1/jwks)"
+
+  echo "== AWS roles (account $ACCOUNT)"
+  # The provider accepts both audiences, so a role without an aud condition
+  # also accepts tokens minted for Azure: the cross-cloud replay case.
+  local kp
+  kp=$(provider "$KIND_ISS" "$AWS_AUD" "$AZ_AUD")
+  local c
+  c=$(printf '{"%s:sub":"system:serviceaccount:payments:api","%s:aud":"%s"}' "$KIND_HOST" "$KIND_HOST" "$AWS_AUD")
+  role federa-lab-exact "$(trustdoc "$kp" StringEquals "$c")"
+  c=$(printf '{"%s:sub":"system:serviceaccount:*"}' "$KIND_HOST")
+  role federa-lab-wildcard "$(trustdoc "$kp" StringLike "$c")"
+
+  echo "== Azure identities (subscription $AZ_SUB, resource group $RG)"
+  azc group create -n "$RG" -l "$LOC" --tags federa-lab=true >/dev/null
+  local kv shop
+  kv=$(uami federa-lab-kv)
+  shop=$(uami federa-lab-shop)
+  fic federa-lab-kv kind-payments-api "$KIND_ISS" system:serviceaccount:payments:api
+  fic federa-lab-shop kind-shop-other "$KIND_ISS" system:serviceaccount:shop:other
+
+  echo "== Workloads"
+  for ns in payments shop; do kk create namespace "$ns" --dry-run=client -o yaml | kk apply -f - >/dev/null; done
+  kk apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  namespace: payments
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::$ACCOUNT:role/federa-lab-exact
+    azure.workload.identity/client-id: $kv
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: worker, namespace: payments}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: other
+  namespace: shop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::$ACCOUNT:role/federa-lab-wildcard
+    azure.workload.identity/client-id: $shop
+EOF
+  echo "up: done"
+}
+
+cmd_spire() {
+  [[ -n ${SPIRE_CONTEXT:-} ]] || die "set SPIRE_CONTEXT"
+  [[ -n ${SPIFFE_ID:-} ]] || die "set SPIFFE_ID (a SPIFFE ID registered on that server)"
+  issuers
+  accounts
+  save SPIRE_CONTEXT "$SPIRE_CONTEXT"
+  save SPIFFE_ID "$SPIFFE_ID"
+
+  if [[ -z ${SPIRE_OLD_REV:-} ]]; then
+    save SPIRE_OLD_REV "$(helmk history "$SPIRE_RELEASE" -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["revision"])')"
+  fi
+  local chart
+  chart=$(helmk list -f "^$SPIRE_RELEASE\$" -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["chart"])')
+  echo "== $SPIRE_CONTEXT: $SPIRE_RELEASE ($chart, rollback target rev $SPIRE_OLD_REV) jwtIssuer -> $SPIRE_ISS"
+  helmk upgrade "$SPIRE_RELEASE" spire --repo https://spiffe.github.io/helm-charts-hardened/ \
+    --version "${chart#spire-}" --reuse-values --set "global.spire.jwtIssuer=$SPIRE_ISS" --wait --timeout 5m >/dev/null
+  sk rollout restart statefulset/spire-server >/dev/null
+  sk rollout status statefulset/spire-server --timeout 180s >/dev/null
+
+  # JWT authorities of the trust bundle, as a JWKS the clouds accept.
+  local jwks
+  jwks=$(sk exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server bundle show -format spiffe |
+    python3 -c '
+import json, sys
+b = json.load(sys.stdin)
+keys = [{k: v for k, v in key.items() if k not in ("use", "spiffe_sequence")} | {"use": "sig"}
+        for key in b["keys"] if key.get("use") == "jwt-svid"]
+print(json.dumps({"keys": keys}))')
+  publish spire "$SPIRE_ISS" "$jwks"
+
+  echo "== SPIFFE principals for $SPIFFE_ID"
+  local sp
+  sp=$(provider "$SPIRE_ISS" "$AWS_AUD")
+  local c
+  c=$(printf '{"%s:sub":"%s","%s:aud":"%s"}' "$SPIRE_HOST" "$SPIFFE_ID" "$SPIRE_HOST" "$AWS_AUD")
+  role federa-lab-spiffe "$(trustdoc "$sp" StringEquals "$c")"
+  uami federa-lab-spiffe >/dev/null
+  fic federa-lab-spiffe spire "$SPIRE_ISS" "$SPIFFE_ID"
+  echo "spire: done"
+}
+
+# exchange CLOUD PRINCIPAL TOKEN -> ok | denied: reason
+exchange() {
+  local out
+  case $1 in
+  aws)
+    if out=$(awsc sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ACCOUNT:role/$2" \
+      --role-session-name federa-lab --web-identity-token "$3" --query AssumedRoleUser.Arn --output text 2>&1); then
+      echo ok
+    else
+      echo "denied: $(grep -o '(.*)' <<<"$out" | head -1)"
+    fi
+    ;;
+  azure)
+    local cid
+    cid=$(azc identity show -g "$RG" -n "$2" --query clientId -o tsv)
+    out=$(curl -sS -X POST "https://login.microsoftonline.com/$TENANT/oauth2/v2.0/token" \
+      --data-urlencode "client_id=$cid" --data-urlencode scope=https://management.azure.com/.default \
+      --data-urlencode grant_type=client_credentials \
+      --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+      --data-urlencode "client_assertion=$3")
+    if grep -q '"access_token"' <<<"$out"; then echo ok; else
+      echo "denied: $(python3 -c 'import json,sys; print(json.load(sys.stdin).get("error_codes"))' <<<"$out")"
+    fi
+    ;;
+  esac
+}
+
+# predicted JSON PRINCIPAL AUD -> ALLOWED | CONDITIONAL | - (federa's verdict for that audience)
+predicted() {
+  python3 -c '
+import json, sys
+data, node, aud = json.loads(sys.argv[1] or "[]"), sys.argv[2], sys.argv[3]
+for r in (data[0]["results"] if data else []):
+    if r["node"] == node and aud in r.get("audiences", []):
+        print(r["verdict"]); break
+else:
+    print("-")' "$1" "$2" "$3"
+}
+
+fail=0
+compare() { # SOURCE PRINCIPAL AUD PREDICTED ACTUAL
+  local want=denied
+  [[ $4 == ALLOWED ]] && want=ok
+  local mark=ok
+  if [[ $4 == CONDITIONAL ]]; then mark="?   "; elif [[ $want == "${5%%:*}" ]]; then mark="ok  "; else mark=FAIL; fail=1; fi
+  printf '%s %-34s %-26s %-28s federa=%-11s cloud=%s\n' "$mark" "$1" "$2" "$3" "$4" "$5"
+}
+
+cmd_test() {
+  issuers
+  accounts
+  export KUBECONFIG="$KCFG${SPIRE_CONTEXT:+:$HOME/.kube/config}"
+  local snap=$OUT/snap-$(date +%Y%m%d-%H%M%S) spire_args=()
+  [[ -n ${SPIRE_CONTEXT:-} ]] && spire_args=(--spire-context "$SPIRE_CONTEXT" --spire-issuer "$SPIRE_ISS")
+  go build -o bin/federa ./cmd/federa
+  echo "== collect -> $snap"
+  bin/federa collect -out "$snap" --context "$KCTX" --aws-profile "$AWSP" --azure-subscription "$AZ_SUB" ${spire_args[@]+"${spire_args[@]}"}
+  echo "== scan"
+  bin/federa scan "$snap" || true
+
+  local principals=(aws:federa-lab-exact aws:federa-lab-wildcard azure:federa-lab-kv azure:federa-lab-shop)
+  [[ -n ${SPIRE_CONTEXT:-} ]] && principals+=(aws:federa-lab-spiffe azure:federa-lab-spiffe)
+
+  echo "== can-become vs real exchanges"
+  local sa pred aud p tok
+  for sa in payments/api payments/worker shop/other; do
+    pred=$(bin/federa can-become "$snap" -sa "$KCTX/$sa" -o json 2>/dev/null || true)
+    for aud in "$AWS_AUD" "$AZ_AUD"; do
+      tok=$(kk create token "${sa#*/}" -n "${sa%/*}" --audience "$aud" --duration 10m)
+      for p in "${principals[@]}"; do
+        compare "k8s:$sa" "$p" "$aud" "$(predicted "$pred" "$p" "$aud")" "$(exchange "${p%%:*}" "${p#*:}" "$tok")"
+      done
+    done
+  done
+
+  if [[ -n ${SPIRE_CONTEXT:-} ]]; then
+    local id
+    for id in "$SPIFFE_ID" "${SPIFFE_ID%/*}/federa-lab-unregistered"; do
+      pred=$(bin/federa can-become "$snap" -sa "$id" -o json 2>/dev/null || true)
+      for aud in "$AWS_AUD" "$AZ_AUD"; do
+        tok=$(sk exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server jwt mint \
+          -spiffeID "$id" -audience "$aud" -ttl 10m)
+        for p in "${principals[@]}"; do
+          compare "$id" "$p" "$aud" "$(predicted "$pred" "$p" "$aud")" "$(exchange "${p%%:*}" "${p#*:}" "$tok")"
+        done
+      done
+    done
+  fi
+  [[ $fail == 0 ]] && echo "CLOUD LAB OK" || { echo "CLOUD LAB: federa and the clouds disagree"; exit 1; }
+}
+
+cmd_down() {
+  [[ -f $STATE ]] || { echo "nothing to delete"; return; }
+  issuers
+  accounts
+  if [[ -n ${SPIRE_CONTEXT:-} && -n ${SPIRE_OLD_REV:-} ]]; then
+    echo "== $SPIRE_CONTEXT: rollback $SPIRE_RELEASE to rev $SPIRE_OLD_REV"
+    helmk rollback "$SPIRE_RELEASE" "$SPIRE_OLD_REV" --wait --timeout 5m >/dev/null
+    sk rollout restart statefulset/spire-server >/dev/null
+    sk rollout status statefulset/spire-server --timeout 180s >/dev/null
+  fi
+  echo "== AWS"
+  local r a
+  for r in federa-lab-exact federa-lab-wildcard federa-lab-spiffe; do
+    awsc iam delete-role --role-name "$r" 2>/dev/null && echo "  deleted role $r" || true
+  done
+  for a in "arn:aws:iam::$ACCOUNT:oidc-provider/$KIND_HOST" "arn:aws:iam::$ACCOUNT:oidc-provider/$SPIRE_HOST"; do
+    awsc iam delete-open-id-connect-provider --open-id-connect-provider-arn "$a" 2>/dev/null && echo "  deleted provider ${a#*/}" || true
+  done
+  if awsc s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+    awsc s3 rm "s3://$BUCKET" --recursive >/dev/null
+    awsc s3api delete-bucket --bucket "$BUCKET"
+    echo "  deleted bucket $BUCKET"
+  fi
+  echo "== Azure"
+  if [[ $(az group exists -n "$RG" --subscription "$AZ_SUB") == true ]]; then
+    azc group delete -n "$RG" --yes
+    echo "  deleted resource group $RG"
+  fi
+  echo "== kind"
+  kind delete cluster --name "$CLUSTER" --kubeconfig "$KCFG" >/dev/null 2>&1 || true
+  mv "$STATE" "$STATE.deleted-$(date +%s)"
+  echo "down: done"
+}
+
+case ${1:-} in
+up | spire | test | down) "cmd_$1" ;;
+*) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
