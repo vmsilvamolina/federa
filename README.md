@@ -12,7 +12,7 @@ and flags over-trusted federation.
 them in the dev cluster, can become a GCP admin by requesting a token with the AWS
 audience. Red edges are cross-cloud token replay.*
 
-Status: v0.1.0, first release. Verdicts are checked against real AWS STS and Entra ID token exchanges (`scripts/cloud-lab.sh`); GCP is covered by unit tests only. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
+Status: v0.1.0, first release. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
 
 ## Install
 
@@ -288,14 +288,16 @@ keeps it):
 
 `scripts/cloud-lab.sh` checks the predictions against the real clouds. It
 publishes an OIDC issuer (discovery document and JWKS) in a public S3 bucket,
-starts a kind cluster with that issuer, and creates IAM roles and Entra managed
-identities that trust it, with no permissions attached. `test` runs `collect`
+starts a kind cluster with that issuer, and creates IAM roles, Entra managed
+identities and, in a new GCP project, Workload Identity pools and service
+accounts that trust it, with no permissions attached. `test` runs `collect`
 and `scan`, then mints a token for every service account and audience and
-exchanges it with AWS STS and Entra ID, comparing each result with
+exchanges it with AWS STS, Entra ID and Google STS (then impersonates the
+service account), comparing each result with
 `can-become`. `spire` does the same for JWT-SVIDs of an existing SPIRE server.
 
 ```sh
-scripts/cloud-lab.sh up      # AWS_PROFILE_LAB, AZ_SUB select the accounts
+scripts/cloud-lab.sh up      # AWS_PROFILE_LAB, AZ_SUB select the accounts; GCP_LAB=0 skips GCP
 scripts/cloud-lab.sh test
 scripts/cloud-lab.sh down    # deletes everything it created
 ```

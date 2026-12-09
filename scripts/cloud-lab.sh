@@ -2,18 +2,20 @@
 # Real-cloud lab: checks federa's predictions against AWS STS and Entra ID by
 # exchanging every token federa reasons about.
 #
-#   scripts/cloud-lab.sh up      public issuer (S3), kind cluster, AWS roles, Azure identities
+#   scripts/cloud-lab.sh up      public issuer (S3), kind cluster, AWS roles, Azure identities,
+#                                GCP project with Workload Identity pools
 #   scripts/cloud-lab.sh spire   point SPIRE_CONTEXT's jwtIssuer at the lab issuer, add SPIFFE principals
 #   scripts/cloud-lab.sh test    collect, scan, and compare can-become with real token exchanges
 #   scripts/cloud-lab.sh down    delete everything and roll SPIRE back
 #
 # Env: AWS_PROFILE_LAB (personal), AWS_REGION_LAB (us-east-1), AZ_SUB (LAB),
-#      AZ_LOCATION (eastus), SPIRE_CONTEXT, SPIRE_NAMESPACE (spire-mgmt),
+#      AZ_LOCATION (eastus), GCP_LAB (1; 0 skips GCP), SPIRE_CONTEXT, SPIRE_NAMESPACE (spire-mgmt),
 #      SPIRE_RELEASE (spire), SPIFFE_ID (SPIFFE ID the SPIFFE principals trust).
 #
 # Every cloud resource is named federa-lab-* and tagged federa-lab=true. The
 # IAM roles have no permission policies and the managed identities no role
-# assignments: obtaining their credentials grants nothing. The bucket serves
+# assignments, and the GCP service accounts live in a project of their own
+# with no other resources: obtaining their credentials grants nothing. The bucket serves
 # only the issuers' discovery documents and public keys.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,6 +33,7 @@ KCTX=kind-$CLUSTER
 KCFG=$OUT/kubeconfig
 SPIRE_NS=${SPIRE_NAMESPACE:-spire-mgmt}
 SPIRE_RELEASE=${SPIRE_RELEASE:-spire}
+GCP_LAB=${GCP_LAB:-1}
 AZ_AUD=api://AzureADTokenExchange
 AWS_AUD=sts.amazonaws.com
 
@@ -122,6 +125,30 @@ fic() { # IDENTITY NAME ISSUER SUBJECT
   echo "  azure $1 <- $4"
 }
 
+gcpc() { gcloud --project "$GCP_PROJECT" --quiet "$@"; }
+gcp_pool_path() { echo "projects/$GCP_NUM/locations/global/workloadIdentityPools/$1"; }
+gcp_sa() { echo "$1@$GCP_PROJECT.iam.gserviceaccount.com"; }
+
+gcp_pool() { # POOL PROVIDER ISSUER [ALLOWED_AUDIENCES]
+  gcpc iam workload-identity-pools describe "$1" --location=global >/dev/null 2>&1 ||
+    gcpc iam workload-identity-pools create "$1" --location=global --display-name="federa lab $1" >/dev/null
+  local aud=()
+  [[ -n ${4:-} ]] && aud=(--allowed-audiences="$4")
+  if ! gcpc iam workload-identity-pools providers describe "$2" --workload-identity-pool="$1" --location=global >/dev/null 2>&1; then
+    gcpc iam workload-identity-pools providers create-oidc "$2" --workload-identity-pool="$1" --location=global \
+      --issuer-uri="$3" --attribute-mapping=google.subject=assertion.sub ${aud[@]+"${aud[@]}"} >/dev/null
+  fi
+  echo "  gcp pool $1/$2${4:+ (allowedAudiences $4)}"
+}
+
+gcp_bind() { # SA_NAME MEMBER
+  gcpc iam service-accounts describe "$(gcp_sa "$1")" >/dev/null 2>&1 ||
+    gcpc iam service-accounts create "$1" --display-name="federa lab; no permissions" >/dev/null
+  gcpc iam service-accounts add-iam-policy-binding "$(gcp_sa "$1")" \
+    --role=roles/iam.workloadIdentityUser --member="$2" >/dev/null
+  echo "  gcp $1 <- $2"
+}
+
 cmd_up() {
   [[ -n ${BUCKET:-} ]] || save BUCKET "federa-lab-oidc-$(openssl rand -hex 4)"
   issuers
@@ -179,6 +206,23 @@ EOF
   fic federa-lab-kv kind-payments-api "$KIND_ISS" system:serviceaccount:payments:api
   fic federa-lab-shop kind-shop-other "$KIND_ISS" system:serviceaccount:shop:other
 
+  local gsa=""
+  if [[ $GCP_LAB == 1 ]]; then
+    [[ -n ${GCP_PROJECT:-} ]] || save GCP_PROJECT "federa-lab-$(openssl rand -hex 4)"
+    echo "== GCP project $GCP_PROJECT"
+    gcloud projects describe "$GCP_PROJECT" >/dev/null 2>&1 ||
+      gcloud projects create "$GCP_PROJECT" --name=federa-lab --labels=federa-lab=true --quiet >/dev/null
+    gcpc services enable iam.googleapis.com sts.googleapis.com iamcredentials.googleapis.com >/dev/null
+    GCP_NUM=$(gcloud projects describe "$GCP_PROJECT" --format='value(projectNumber)')
+    # federa-lab: default audience only, one subject per service account.
+    # federa-lab-replay: accepts AWS's audience, and grants the whole pool.
+    gcp_pool federa-lab kind "$KIND_ISS"
+    gcp_pool federa-lab-replay kind "$KIND_ISS" "$AWS_AUD"
+    gcp_bind federa-lab-bq "principal://iam.googleapis.com/$(gcp_pool_path federa-lab)/subject/system:serviceaccount:payments:api"
+    gcp_bind federa-lab-pool "principalSet://iam.googleapis.com/$(gcp_pool_path federa-lab-replay)/*"
+    gsa=$(gcp_sa federa-lab-bq)
+  fi
+
   echo "== Workloads"
   for ns in payments shop; do kk create namespace "$ns" --dry-run=client -o yaml | kk apply -f - >/dev/null; done
   kk apply -f - >/dev/null <<EOF
@@ -189,7 +233,8 @@ metadata:
   namespace: payments
   annotations:
     eks.amazonaws.com/role-arn: arn:aws:iam::$ACCOUNT:role/federa-lab-exact
-    azure.workload.identity/client-id: $kv
+    azure.workload.identity/client-id: $kv${gsa:+
+    iam.gke.io/gcp-service-account: $gsa}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -205,6 +250,8 @@ metadata:
     azure.workload.identity/client-id: $shop
 EOF
   echo "up: done"
+  [[ $GCP_LAB == 1 ]] && echo "note: new GCP IAM bindings take a few minutes to apply; a GCP mismatch right after up can be that"
+  return 0
 }
 
 cmd_spire() {
@@ -272,6 +319,29 @@ exchange() {
       echo "denied: $(python3 -c 'import json,sys; print(json.load(sys.stdin).get("error_codes"))' <<<"$out")"
     fi
     ;;
+  gcp)
+    local prov fedtok why=""
+    for prov in federa-lab federa-lab-replay; do
+      out=$(curl -sS https://sts.googleapis.com/v1/token \
+        --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+        --data-urlencode "audience=//iam.googleapis.com/$(gcp_pool_path "$prov")/providers/kind" \
+        --data-urlencode scope=https://www.googleapis.com/auth/cloud-platform \
+        --data-urlencode requested_token_type=urn:ietf:params:oauth:token-type:access_token \
+        --data-urlencode subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+        --data-urlencode "subject_token=$3")
+      fedtok=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("access_token",""))' <<<"$out")
+      if [[ -z $fedtok ]]; then
+        why+="$prov:sts:$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("error",""))' <<<"$out") "
+        continue
+      fi
+      out=$(curl -sS -X POST -H "Authorization: Bearer $fedtok" -H 'Content-Type: application/json' \
+        -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' \
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$2:generateAccessToken")
+      if grep -q '"accessToken"' <<<"$out"; then echo ok; return; fi
+      why+="$prov:iam:$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("error",{}).get("status",""))' <<<"$out") "
+    done
+    echo "denied: ${why% }"
+    ;;
   esac
 }
 
@@ -280,6 +350,8 @@ predicted() {
   python3 -c '
 import json, sys
 data, node, aud = json.loads(sys.argv[1] or "[]"), sys.argv[2], sys.argv[3]
+if aud.startswith("https://iam.googleapis.com/") and node.startswith("gcp:"):
+    aud = "default"  # federa lists a GCP provider own audience as "default"
 for r in (data[0]["results"] if data else []):
     if r["node"] == node and aud in r.get("audiences", []):
         print(r["verdict"]); break
@@ -302,20 +374,27 @@ cmd_test() {
   export KUBECONFIG="$KCFG${SPIRE_CONTEXT:+:$HOME/.kube/config}"
   local snap=$OUT/snap-$(date +%Y%m%d-%H%M%S) spire_args=()
   [[ -n ${SPIRE_CONTEXT:-} ]] && spire_args=(--spire-context "$SPIRE_CONTEXT" --spire-issuer "$SPIRE_ISS")
+  local gcp_args=() auds=("$AWS_AUD" "$AZ_AUD")
+  if [[ -n ${GCP_PROJECT:-} ]]; then
+    GCP_NUM=$(gcloud projects describe "$GCP_PROJECT" --format='value(projectNumber)')
+    gcp_args=(--gcp-project "$GCP_PROJECT")
+    auds+=("https://iam.googleapis.com/$(gcp_pool_path federa-lab)/providers/kind")
+  fi
   go build -o bin/federa ./cmd/federa
   echo "== collect -> $snap"
-  bin/federa collect -out "$snap" --context "$KCTX" --aws-profile "$AWSP" --azure-subscription "$AZ_SUB" ${spire_args[@]+"${spire_args[@]}"}
+  bin/federa collect -out "$snap" --context "$KCTX" --aws-profile "$AWSP" --azure-subscription "$AZ_SUB" ${gcp_args[@]+"${gcp_args[@]}"} ${spire_args[@]+"${spire_args[@]}"}
   echo "== scan"
   bin/federa scan "$snap" || true
 
   local principals=(aws:federa-lab-exact aws:federa-lab-wildcard azure:federa-lab-kv azure:federa-lab-shop)
+  [[ -n ${GCP_PROJECT:-} ]] && principals+=("gcp:$(gcp_sa federa-lab-bq)" "gcp:$(gcp_sa federa-lab-pool)")
   [[ -n ${SPIRE_CONTEXT:-} ]] && principals+=(aws:federa-lab-spiffe azure:federa-lab-spiffe)
 
   echo "== can-become vs real exchanges"
   local sa pred aud p tok
   for sa in payments/api payments/worker shop/other; do
     pred=$(bin/federa can-become "$snap" -sa "$KCTX/$sa" -o json 2>/dev/null || true)
-    for aud in "$AWS_AUD" "$AZ_AUD"; do
+    for aud in "${auds[@]}"; do
       tok=$(kk create token "${sa#*/}" -n "${sa%/*}" --audience "$aud" --duration 10m)
       for p in "${principals[@]}"; do
         compare "k8s:$sa" "$p" "$aud" "$(predicted "$pred" "$p" "$aud")" "$(exchange "${p%%:*}" "${p#*:}" "$tok")"
@@ -365,6 +444,13 @@ cmd_down() {
   if [[ $(az group exists -n "$RG" --subscription "$AZ_SUB") == true ]]; then
     azc group delete -n "$RG" --yes
     echo "  deleted resource group $RG"
+  fi
+  if [[ -n ${GCP_PROJECT:-} ]]; then
+    echo "== GCP"
+    if gcloud projects describe "$GCP_PROJECT" --format='value(lifecycleState)' 2>/dev/null | grep -qx ACTIVE; then
+      gcloud projects delete "$GCP_PROJECT" --quiet
+      echo "  deleted project $GCP_PROJECT (pending deletion for 30 days)"
+    fi
   fi
   echo "== kind"
   kind delete cluster --name "$CLUSTER" --kubeconfig "$KCFG" >/dev/null 2>&1 || true
