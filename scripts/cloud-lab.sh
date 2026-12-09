@@ -42,7 +42,24 @@ awsc() { aws --profile "$AWSP" --region "$REGION" "$@"; }
 azc() { az "$@" --subscription "$AZ_SUB"; }
 kk() { kubectl --kubeconfig "$KCFG" --context "$KCTX" "$@"; }
 sk() { kubectl --context "$SPIRE_CONTEXT" -n "$SPIRE_NS" "$@"; }
-helmk() { helm --kube-context "$SPIRE_CONTEXT" -n "$SPIRE_NS" "$@"; }
+# Own Helm repository config and cache, so broken local repos don't matter.
+helmk() {
+  HELM_REPOSITORY_CONFIG="$OUT/helm/repositories.yaml" HELM_REPOSITORY_CACHE="$OUT/helm/cache" \
+    HELM_CACHE_HOME="$OUT/helm/cachehome" helm --kube-context "$SPIRE_CONTEXT" -n "$SPIRE_NS" "$@"
+}
+
+# spire-controller-manager's webhook runs in the spire-server pod. When a
+# release change restarts that pod, Helm's patches to ClusterSPIFFEIDs fail
+# until it is back, so retry once the pod is ready.
+helm_retry() {
+  local i
+  for i in 1 2 3; do
+    helmk "$@" >/dev/null && return 0
+    echo "  retrying after spire-server is ready ($i/3)"
+    sk rollout status statefulset/spire-server --timeout 180s >/dev/null || true
+  done
+  return 1
+}
 
 issuers() {
   [[ -n ${BUCKET:-} ]] || die "no lab state; run up first"
@@ -204,8 +221,8 @@ cmd_spire() {
   local chart
   chart=$(helmk list -f "^$SPIRE_RELEASE\$" -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["chart"])')
   echo "== $SPIRE_CONTEXT: $SPIRE_RELEASE ($chart, rollback target rev $SPIRE_OLD_REV) jwtIssuer -> $SPIRE_ISS"
-  helmk upgrade "$SPIRE_RELEASE" spire --repo https://spiffe.github.io/helm-charts-hardened/ \
-    --version "${chart#spire-}" --reuse-values --set "global.spire.jwtIssuer=$SPIRE_ISS" --wait --timeout 5m >/dev/null
+  helm_retry upgrade "$SPIRE_RELEASE" spire --repo https://spiffe.github.io/helm-charts-hardened/ \
+    --version "${chart#spire-}" --reuse-values --set "global.spire.jwtIssuer=$SPIRE_ISS" --wait --timeout 5m
   sk rollout restart statefulset/spire-server >/dev/null
   sk rollout status statefulset/spire-server --timeout 180s >/dev/null
 
@@ -328,8 +345,7 @@ cmd_down() {
   accounts
   if [[ -n ${SPIRE_CONTEXT:-} && -n ${SPIRE_OLD_REV:-} ]]; then
     echo "== $SPIRE_CONTEXT: rollback $SPIRE_RELEASE to rev $SPIRE_OLD_REV"
-    helmk rollback "$SPIRE_RELEASE" "$SPIRE_OLD_REV" --wait --timeout 5m >/dev/null
-    sk rollout restart statefulset/spire-server >/dev/null
+    helm_retry rollback "$SPIRE_RELEASE" "$SPIRE_OLD_REV" --wait --timeout 5m
     sk rollout status statefulset/spire-server --timeout 180s >/dev/null
   fi
   echo "== AWS"
