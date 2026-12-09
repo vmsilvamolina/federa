@@ -17,7 +17,8 @@ jobs:
         with: {go-version: stable}
       # ... cloud logins and kubeconfig here (aws-actions/configure-aws-credentials,
       # google-github-actions/auth, azure/login) ...
-      - run: go run ./cmd/federa collect -out snap --context prod --aws-profile default --gcp-project my-project --azure-subscription my-sub
-      - run: go run ./cmd/federa scan snap -o sarif -exit-zero > federa.sarif
+      - run: go install github.com/vmsilvamolina/federa/cmd/federa@v0.1.0
+      - run: federa collect -out snap --context prod --aws-profile default --gcp-project my-project --azure-subscription my-sub
+      - run: federa scan snap -o sarif -exit-zero > federa.sarif
       - uses: github/codeql-action/upload-sarif@v3
         with: {sarif_file: federa.sarif, category: federa}

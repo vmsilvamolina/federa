@@ -12,7 +12,7 @@ and flags over-trusted federation.
 them in the dev cluster, can become a GCP admin by requesting a token with the AWS
 audience. Red edges are cross-cloud token replay.*
 
-Status: v0.6. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
+Status: v0.1.0, first release. Verdicts are checked against real AWS STS and Entra ID token exchanges (`scripts/cloud-lab.sh`); GCP is covered by unit tests only. Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
 
 ## Install
 
@@ -20,7 +20,7 @@ Status: v0.6. Live collection through the cloud CLIs, SPIRE support, graph queri
 go install github.com/vmsilvamolina/federa/cmd/federa@latest
 ```
 
-Or download a binary from the releases page (Linux, macOS, Windows; amd64 and arm64).
+Or download a binary from the [releases page](https://github.com/vmsilvamolina/federa/releases) (Linux, macOS, Windows; amd64 and arm64).
 `collect` uses the CLIs you already have (`kubectl`, `aws`, `gcloud`, `az`); every
 other command works offline on a snapshot.
 
