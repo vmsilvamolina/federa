@@ -66,6 +66,15 @@ var fakeCLI = map[string]string{
 	"az identity federated-credential list --identity-name kv-reader --resource-group rg --subscription sub1 -o json": `[
 		{"name":"eks","issuer":"` + issuer + `","subject":"system:serviceaccount:payments:api","audiences":["api://AzureADTokenExchange"]}]`,
 	"az identity federated-credential list --identity-name unused --resource-group rg --subscription sub1 -o json": `[]`,
+	"az identity list --subscription sub2 -o json":                                                                 `[]`,
+	"az identity list --subscription other -o json":                                                                `[]`,
+	"az account show --subscription sub1 -o json":                                                                  `{"tenantId":"t1"}`,
+	"az account show --subscription sub2 -o json":                                                                  `{"tenantId":"t1"}`,
+	"az account show --subscription other -o json":                                                                 `{"tenantId":"t2"}`,
+	"az account show -o json":                                                                                      `{"tenantId":"t1"}`,
+	"az ad app list --all --query [].{appId:appId,displayName:displayName} -o json":                                `[{"appId":"app-1","displayName":"deployer"}]`,
+	"az ad app federated-credential list --id app-1 -o json": `[
+		{"name":"gh","issuer":"https://token.actions.githubusercontent.com","subject":"repo:acme/app:ref:refs/heads/main","audiences":["api://AzureADTokenExchange"]}]`,
 }
 
 func fakeRun(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -214,5 +223,26 @@ func TestCollectSPIREPodUIDs(t *testing.T) {
 	}
 	if out := g.Out(snapshot.SAID("cm", "batch", "a")); len(out) != 1 {
 		t.Errorf("batch/a must only reach its own pod's ID: %+v", out)
+	}
+}
+
+// az ad reads the active account's tenant: apps are collected once per tenant,
+// and skipped (with an error) for a subscription in another tenant.
+func TestCollectAzureAppsPerTenant(t *testing.T) {
+	dir := t.TempDir()
+	man, err := Collect(context.Background(), Options{
+		Out: dir, AzureSubscriptions: []string{"sub1", "sub2", "other"}, AzureApps: true, Run: fakeRun,
+	})
+	if err == nil || !strings.Contains(err.Error(), "tenant t2") {
+		t.Errorf("want an error for the subscription in another tenant, got %v", err)
+	}
+	apps := 0
+	for _, p := range man.Principals {
+		if p.ID == "app-1" {
+			apps++
+		}
+	}
+	if apps != 1 {
+		t.Errorf("app registration collected %d times, want once: %+v", apps, man.Principals)
 	}
 }

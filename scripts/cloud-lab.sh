@@ -206,6 +206,19 @@ EOF
   fic federa-lab-kv kind-payments-api "$KIND_ISS" system:serviceaccount:payments:api
   fic federa-lab-shop kind-shop-other "$KIND_ISS" system:serviceaccount:shop:other
 
+  # An Entra app registration (collected with --azure-apps) with a service
+  # principal, so the client credentials flow can issue it a token.
+  if [[ -z ${AZ_APP_ID:-} ]]; then
+    [[ $(az account show --subscription "$AZ_SUB" --query tenantId -o tsv) == $(az account show --query tenantId -o tsv) ]] ||
+      die "the active az account is not in $AZ_SUB's tenant: az ad commands would use the wrong tenant"
+    save AZ_APP_ID "$(az ad app create --display-name federa-lab-app --query appId -o tsv)"
+  fi
+  az ad sp show --id "$AZ_APP_ID" >/dev/null 2>&1 || az ad sp create --id "$AZ_APP_ID" >/dev/null
+  if ! az ad app federated-credential list --id "$AZ_APP_ID" --query "[?name=='kind-payments-worker']" -o tsv | grep -q .; then
+    az ad app federated-credential create --id "$AZ_APP_ID" --parameters "$(printf '{"name":"kind-payments-worker","issuer":"%s","subject":"system:serviceaccount:payments:worker","audiences":["%s"]}' "$KIND_ISS" "$AZ_AUD")" >/dev/null
+  fi
+  echo "  azure app federa-lab-app ($AZ_APP_ID) <- system:serviceaccount:payments:worker"
+
   local gsa=""
   if [[ $GCP_LAB == 1 ]]; then
     [[ -n ${GCP_PROJECT:-} ]] || save GCP_PROJECT "federa-lab-$(openssl rand -hex 4)"
@@ -309,7 +322,11 @@ exchange() {
     ;;
   azure)
     local cid
-    cid=$(azc identity show -g "$RG" -n "$2" --query clientId -o tsv)
+    if [[ $2 == app-* ]]; then
+      cid=$AZ_APP_ID
+    else
+      cid=$(azc identity show -g "$RG" -n "$2" --query clientId -o tsv)
+    fi
     out=$(curl -sS -X POST "https://login.microsoftonline.com/$TENANT/oauth2/v2.0/token" \
       --data-urlencode "client_id=$cid" --data-urlencode scope=https://management.azure.com/.default \
       --data-urlencode grant_type=client_credentials \
@@ -382,11 +399,11 @@ cmd_test() {
   fi
   go build -o bin/federa ./cmd/federa
   echo "== collect -> $snap"
-  bin/federa collect -out "$snap" --context "$KCTX" --aws-profile "$AWSP" --azure-subscription "$AZ_SUB" ${gcp_args[@]+"${gcp_args[@]}"} ${spire_args[@]+"${spire_args[@]}"}
+  bin/federa collect -out "$snap" --context "$KCTX" --aws-profile "$AWSP" --azure-subscription "$AZ_SUB" --azure-apps ${gcp_args[@]+"${gcp_args[@]}"} ${spire_args[@]+"${spire_args[@]}"}
   echo "== scan"
   bin/federa scan "$snap" || true
 
-  local principals=(aws:federa-lab-exact aws:federa-lab-wildcard azure:federa-lab-kv azure:federa-lab-shop)
+  local principals=(aws:federa-lab-exact aws:federa-lab-wildcard azure:federa-lab-kv azure:federa-lab-shop azure:app-federa-lab-app)
   [[ -n ${GCP_PROJECT:-} ]] && principals+=("gcp:$(gcp_sa federa-lab-bq)" "gcp:$(gcp_sa federa-lab-pool)")
   [[ -n ${SPIRE_CONTEXT:-} ]] && principals+=(aws:federa-lab-spiffe azure:federa-lab-spiffe)
 
@@ -441,6 +458,11 @@ cmd_down() {
     echo "  deleted bucket $BUCKET"
   fi
   echo "== Azure"
+  if [[ -n ${AZ_APP_ID:-} ]] && az ad app show --id "$AZ_APP_ID" >/dev/null 2>&1; then
+    az ad sp delete --id "$AZ_APP_ID" 2>/dev/null || true
+    az ad app delete --id "$AZ_APP_ID"
+    echo "  deleted app registration federa-lab-app"
+  fi
   if [[ $(az group exists -n "$RG" --subscription "$AZ_SUB") == true ]]; then
     azc group delete -n "$RG" --yes
     echo "  deleted resource group $RG"

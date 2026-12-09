@@ -224,6 +224,17 @@ func IsMultiTenantIssuer(issuer string) bool {
 	return false
 }
 
+// IsIdentityProviderIssuer reports whether issuer is a cloud identity
+// provider's own token service (Entra ID, Google), which issues tokens for its
+// managed identities and service accounts rather than for a cluster. Entra app
+// registrations trust it for managed-identity-to-app federation, such as the
+// agent identities Azure AI Foundry creates.
+func IsIdentityProviderIssuer(issuer string) bool {
+	n := NormalizeIssuer(issuer)
+	return strings.HasPrefix(n, "login.microsoftonline.com/") || strings.HasPrefix(n, "sts.windows.net/") ||
+		n == "accounts.google.com"
+}
+
 // Rule describes a check for report formats (SARIF, PolicyReport).
 type Rule struct {
 	ID       string

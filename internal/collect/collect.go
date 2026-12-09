@@ -86,6 +86,8 @@ type collector struct {
 	opts Options
 	man  Manifest
 	errs []error
+	// appTenants are the Entra tenants whose app registrations were collected.
+	appTenants map[string]bool
 }
 
 func Collect(ctx context.Context, opts Options) (*Manifest, error) {
@@ -354,6 +356,29 @@ func (c *collector) azure(ctx context.Context, sub string) {
 	if !c.opts.AzureApps {
 		return
 	}
+	// az ad reads the tenant of the active az account, whatever --subscription
+	// says: collect apps only when that is the subscription's tenant, and once
+	// per tenant.
+	var subAcct, active struct {
+		TenantID string `json:"tenantId"`
+	}
+	if !c.run(ctx, &subAcct, "az", "account", "show", "--subscription", sub, "-o", "json") ||
+		!c.run(ctx, &active, "az", "account", "show", "-o", "json") {
+		return
+	}
+	if subAcct.TenantID != active.TenantID {
+		c.fail(fmt.Errorf("azure %s: app registrations skipped: the active az account is in tenant %s, the subscription in tenant %s (run: az account set --subscription %s)",
+			sub, active.TenantID, subAcct.TenantID, sub))
+		return
+	}
+	if c.appTenants[subAcct.TenantID] {
+		c.logf("  app registrations of tenant %s already collected", subAcct.TenantID)
+		return
+	}
+	if c.appTenants == nil {
+		c.appTenants = map[string]bool{}
+	}
+	c.appTenants[subAcct.TenantID] = true
 	var apps []struct {
 		AppID       string `json:"appId"`
 		DisplayName string `json:"displayName"`

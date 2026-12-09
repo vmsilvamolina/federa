@@ -195,7 +195,7 @@ Snapshot file `spire/<name>.json`:
 | Kubernetes | `kubectl get --raw /.well-known/openid-configuration`, `kubectl get serviceaccounts -A` |
 | AWS | `aws iam list-roles`, `aws iam list-open-id-connect-providers` / `get-open-id-connect-provider` (IAM `ListRoles`, `ListOpenIDConnectProviders`, `GetOpenIDConnectProvider`) |
 | GCP | `gcloud iam workload-identity-pools list` / `providers list`, `gcloud iam service-accounts list` / `get-iam-policy` |
-| Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list` |
+| Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list`, once per tenant. `az ad` uses the tenant of the active az account, so apps are skipped (with an error) for a subscription in another tenant: `az account set` to it first |
 | SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json`; with per-pod entries, `kubectl get pods -A` on each attested cluster. Pod `spire-server-0`, container `spire-server`; the namespace is found with `kubectl get pods -A --field-selector metadata.name=spire-server-0` (`spire-mgmt` in the hardened chart quickstart), else `spire-server` |
 
 For Kubernetes, the only permission `collect` needs is `list serviceaccounts`
@@ -244,7 +244,7 @@ Graph checks (need cluster snapshots in `k8s/` or SPIRE snapshots in `spire/`; a
 | FED004 | high | Several clusters share one issuer: a dev token is accepted wherever prod is trusted |
 | FED005 | medium | SA annotation (`eks.amazonaws.com/role-arn`, `iam.gke.io/gcp-service-account`, `azure.workload.identity/client-id`) points to a principal whose trust does not accept the SA with the default audience, or to a principal missing from an AWS account / GCP project that was collected (deleted, or not federated): broken or stale |
 | FED006 | high | Principal reachable from more than `-blast-radius` SAs (default 5) or from more than one namespace |
-| FED008 | medium | Trusted issuer matches no collected cluster or SPIRE server (and is not a known CI issuer): uncollected source, or a dangling trust to a deleted cluster |
+| FED008 | medium | Trusted issuer matches no collected cluster or SPIRE server (and is not a known CI issuer or a cloud identity provider such as Entra ID, which Azure AI Foundry agent identities trust): uncollected source, or a dangling trust to a deleted cluster |
 | FED009 | high | SPIRE entry gives a SPIFFE ID to every SA of a namespace (no `k8s:sa` or pod selector), and that ID can become cloud principals |
 
 AWS STS rejects a token whose `aud` is not one of the OIDC provider's client IDs
@@ -289,7 +289,7 @@ keeps it):
 `scripts/cloud-lab.sh` checks the predictions against the real clouds. It
 publishes an OIDC issuer (discovery document and JWKS) in a public S3 bucket,
 starts a kind cluster with that issuer, and creates IAM roles, Entra managed
-identities and, in a new GCP project, Workload Identity pools and service
+identities, an Entra app registration and, in a new GCP project, Workload Identity pools and service
 accounts that trust it, with no permissions attached. `test` runs `collect`
 and `scan`, then mints a token for every service account and audience and
 exchanges it with AWS STS, Entra ID and Google STS (then impersonates the

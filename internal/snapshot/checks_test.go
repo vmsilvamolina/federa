@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/vmsilvamolina/federa/internal/aws"
+	"github.com/vmsilvamolina/federa/internal/azure"
 	"github.com/vmsilvamolina/federa/internal/fed"
 )
 
@@ -149,5 +150,20 @@ func TestStaleAnnotation(t *testing.T) {
 	}
 	if len(stale) != 1 || stale[0].Resource.Name != "gone" || !strings.Contains(stale[0].Message, "AWS account 1") {
 		t.Errorf("stale: %+v", stale)
+	}
+}
+
+// Entra app registrations that federate with the tenant's own Entra ID (Azure
+// AI Foundry agent identities) trust no cluster: no FED008 for them.
+func TestNoOrphanForIdentityProviderIssuer(t *testing.T) {
+	s := fixture(t)
+	sub := "1ba2b8a2-838f-405d-aacc-aa452b6d91d8"
+	s.Azure = []AzureIdentity{{Name: "app-agent-blueprint", Credentials: []azure.Credential{
+		{Name: "mi", Issuer: "https://login.microsoftonline.com/8d7bb5f4-f937-4813-9927-5a424e8028ea/v2.0", Subject: &sub, Audiences: []string{"api://AzureADTokenExchange"}},
+	}}}
+	for _, f := range byID(s.GraphFindings(s.Graph(), GraphOptions{BlastRadius: 5}))[fed.FED008] {
+		if f.Principal == "app-agent-blueprint" {
+			t.Errorf("Entra ID issuer reported as orphan: %+v", f)
+		}
 	}
 }

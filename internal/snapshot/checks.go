@@ -239,7 +239,7 @@ func (s *Snapshot) orphanIssuers() []fed.Finding {
 	var out []fed.Finding
 	add := func(cloud fed.Cloud, principal, issuer string) {
 		n := fed.NormalizeIssuer(issuer)
-		if n == "" || known[n] || fed.IsMultiTenantIssuer(n) {
+		if n == "" || known[n] || fed.IsMultiTenantIssuer(n) || fed.IsIdentityProviderIssuer(n) {
 			return
 		}
 		key := string(cloud) + "|" + principal + "|" + n

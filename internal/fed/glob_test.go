@@ -70,3 +70,18 @@ func TestGlobAllocs(t *testing.T) {
 		t.Errorf("Glob allocates %v times", n)
 	}
 }
+
+func TestIsIdentityProviderIssuer(t *testing.T) {
+	for iss, want := range map[string]bool{
+		"https://login.microsoftonline.com/8d7bb5f4-f937-4813-9927-5a424e8028ea/v2.0": true,
+		"https://sts.windows.net/8d7bb5f4-f937-4813-9927-5a424e8028ea/":               true,
+		"https://accounts.google.com":                                                 true,
+		"https://oidc.eks.us-east-1.amazonaws.com/id/ABC":                             false,
+		"https://token.actions.githubusercontent.com":                                 false,
+		"https://login.microsoftonline.com.evil.example/x":                            false,
+	} {
+		if got := IsIdentityProviderIssuer(iss); got != want {
+			t.Errorf("IsIdentityProviderIssuer(%q) = %v, want %v", iss, got, want)
+		}
+	}
+}
