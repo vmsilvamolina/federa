@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/vmsilvamolina/federa/internal/fed"
@@ -82,6 +83,10 @@ type FederatedTrust struct {
 	Issuer      string // e.g. oidc.eks.us-east-1.amazonaws.com/id/ABC
 	// Conditions keyed by claim ("sub", "aud"), each with operator and values.
 	Conditions map[string][]ClaimCondition
+	// Audiences are the client IDs of the IAM OIDC provider: STS only
+	// accepts tokens whose aud is one of them. nil when the provider is
+	// unknown, which accepts any aud.
+	Audiences []string
 }
 
 type ClaimCondition struct {
@@ -148,6 +153,9 @@ func claimFor(key, issuer string) (string, bool) {
 // every condition on this trust. Unknown operators are treated conservatively
 // as non-matching.
 func (ft FederatedTrust) Allows(sub, aud string) bool {
+	if !ft.AcceptsAudience(aud) {
+		return false
+	}
 	claims := map[string]string{"sub": sub, "aud": aud}
 	for claim, conds := range ft.Conditions {
 		val, known := claims[claim]
@@ -161,6 +169,12 @@ func (ft FederatedTrust) Allows(sub, aud string) bool {
 		}
 	}
 	return true
+}
+
+// AcceptsAudience reports whether the provider accepts aud (always true when
+// the provider is unknown).
+func (ft FederatedTrust) AcceptsAudience(aud string) bool {
+	return ft.Audiences == nil || slices.Contains(ft.Audiences, aud)
 }
 
 // Evaluate tests a token against every federated trust in the policy.

@@ -44,6 +44,10 @@ var fakeCLI = map[string]string{
 			"Condition":{"StringEquals":{"oidc.eks.us-east-1.amazonaws.com/id/ABC:sub":"system:serviceaccount:payments:api","oidc.eks.us-east-1.amazonaws.com/id/ABC:aud":"sts.amazonaws.com"}}}]}},
 		{"RoleName":"ec2-role","Arn":"arn:aws:iam::1:role/ec2-role","AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}}]}`,
 
+	"aws iam list-open-id-connect-providers --output json": `{"OpenIDConnectProviderList":[{"Arn":"arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC"}]}`,
+	"aws iam get-open-id-connect-provider --open-id-connect-provider-arn arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC --output json": `{
+		"Url":"oidc.eks.us-east-1.amazonaws.com/id/ABC","ClientIDList":["sts.amazonaws.com"],"ThumbprintList":["x"],"Tags":[]}`,
+
 	"gcloud iam workload-identity-pools list --location=global --project acme --format=json": `[{"name":"projects/123/locations/global/workloadIdentityPools/eks"}]`,
 	"gcloud iam workload-identity-pools providers list --workload-identity-pool=eks --location=global --project acme --format=json": `[
 		{"name":"projects/123/locations/global/workloadIdentityPools/eks/providers/prod","attributeMapping":{"google.subject":"assertion.sub"},
@@ -95,6 +99,10 @@ func TestCollectAndGraph(t *testing.T) {
 	}
 	if len(snap.Clusters) != 1 || snap.Clusters[0].Issuer != issuer {
 		t.Fatalf("cluster not loaded: %+v", snap.Clusters)
+	}
+	if len(snap.AWSProviders) != 1 || snap.AWSProviders[0].ARN != "arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC" ||
+		len(snap.AWSProviders[0].ClientIDList) != 1 {
+		t.Errorf("OIDC provider not collected: %+v", snap.AWSProviders)
 	}
 	if ann := snap.Clusters[0].ServiceAccounts[0].Annotations; len(ann) != 1 {
 		t.Errorf("only federation annotations should be kept: %v", ann)

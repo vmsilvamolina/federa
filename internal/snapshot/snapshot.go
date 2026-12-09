@@ -30,9 +30,9 @@ import (
 
 // Files lists input files per kind.
 type Files struct {
-	K8s, AWS, GCP, GCPProviders, Azure []string
-	SPIRE                              []string
-	Manifests                          []string
+	K8s, AWS, AWSProviders, GCP, GCPProviders, Azure []string
+	SPIRE                                            []string
+	Manifests                                        []string
 }
 
 func (f Files) Empty() bool {
@@ -53,6 +53,8 @@ func (f *Files) Discover(dir string) error {
 		switch {
 		case parent == "_meta" && filepath.Base(p) == "manifest.json":
 			f.Manifests = append(f.Manifests, p)
+		case parent == "providers" && grand == "aws":
+			f.AWSProviders = append(f.AWSProviders, p)
 		case parent == "providers" && grand == "gcp":
 			f.GCPProviders = append(f.GCPProviders, p)
 		case parent == "k8s":
@@ -104,6 +106,7 @@ type AzureIdentity struct {
 type Snapshot struct {
 	Clusters     []Cluster
 	AWS          []AWSRole
+	AWSProviders []aws.Provider
 	GCP          []GCPServiceAccount
 	GCPProviders []gcp.Provider
 	Azure        []AzureIdentity
@@ -175,6 +178,16 @@ func Load(f Files) (*Snapshot, error) {
 			s.Sources["aws:"+nameOf(p)] = p
 		}
 	}
+	for _, p := range f.AWSProviders {
+		if b, ok := read(p); ok {
+			pv, err := aws.ParseProvider(b)
+			if err != nil {
+				fail(p, err)
+				continue
+			}
+			s.AWSProviders = append(s.AWSProviders, *pv)
+		}
+	}
 	for _, p := range f.GCPProviders {
 		if b, ok := read(p); ok {
 			ps, err := gcp.ParseProviders(b)
@@ -235,8 +248,9 @@ func Load(f Files) (*Snapshot, error) {
 // Findings runs every analyzer.
 func (s *Snapshot) Findings() []fed.Finding {
 	var out []fed.Finding
+	ids := s.awsClientIDs()
 	for _, r := range s.AWS {
-		out = append(out, aws.Analyze(r.Name, r.Policy)...)
+		out = append(out, aws.AnalyzeTrusts(r.Name, aws.WithProviders(r.Policy.FederatedTrusts(), ids))...)
 	}
 	out = append(out, gcp.AnalyzeProviders(s.GCPProviders)...)
 	for _, sa := range s.GCP {
@@ -279,8 +293,9 @@ type awsTrusts struct {
 
 func (s *Snapshot) evaluator() *evaluator {
 	ev := &evaluator{s: s, awsByIss: map[string][]awsTrusts{}, gcpByPool: gcp.ProvidersByPool(s.GCPProviders)}
+	ids := s.awsClientIDs()
 	for _, r := range s.AWS {
-		ts := r.Policy.FederatedTrusts()
+		ts := aws.WithProviders(r.Policy.FederatedTrusts(), ids)
 		ev.awsAll = append(ev.awsAll, awsTrusts{r.Name, ts})
 		byIss := map[string][]aws.FederatedTrust{}
 		for _, ft := range ts {
@@ -393,6 +408,11 @@ func (s *Snapshot) Audiences() []string {
 			}
 		}
 	}
+	for _, p := range s.AWSProviders {
+		for _, a := range p.ClientIDList {
+			set[a] = true
+		}
+	}
 	for _, p := range s.GCPProviders {
 		if p.OIDC != nil {
 			for _, a := range p.OIDC.AllowedAudiences {
@@ -413,6 +433,15 @@ func (s *Snapshot) Audiences() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// awsClientIDs maps each collected IAM OIDC provider ARN to its client IDs.
+func (s *Snapshot) awsClientIDs() map[string][]string {
+	m := make(map[string][]string, len(s.AWSProviders))
+	for _, p := range s.AWSProviders {
+		m[p.ARN] = p.ClientIDList
+	}
+	return m
 }
 
 func dedupe(fs []fed.Finding) []fed.Finding {

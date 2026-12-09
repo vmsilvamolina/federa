@@ -220,10 +220,9 @@ func federationAnnotations(a map[string]string) map[string]string {
 // ---- AWS ----
 
 func (c *collector) aws(ctx context.Context, profile string) {
-	args := []string{"iam", "list-roles", "--output", "json"}
+	args := withProfile([]string{"iam", "list-roles", "--output", "json"}, profile)
 	label := "default"
 	if profile != "" {
-		args = append(args, "--profile", profile)
 		label = profile
 	}
 	c.logf("aws %s", label)
@@ -251,6 +250,34 @@ func (c *collector) aws(ctx context.Context, profile string) {
 		n++
 	}
 	c.logf("  %d roles, %d with OIDC federation", len(res.Roles), n)
+
+	// The providers' client IDs limit the audiences STS accepts.
+	var provs struct {
+		List []struct {
+			Arn string `json:"Arn"`
+		} `json:"OpenIDConnectProviderList"`
+	}
+	if !c.run(ctx, &provs, "aws", withProfile([]string{"iam", "list-open-id-connect-providers", "--output", "json"}, profile)...) {
+		return
+	}
+	for _, p := range provs.List {
+		var doc map[string]any
+		if !c.run(ctx, &doc, "aws", withProfile([]string{"iam", "get-open-id-connect-provider", "--open-id-connect-provider-arn", p.Arn, "--output", "json"}, profile)...) {
+			continue
+		}
+		doc["Arn"] = p.Arn
+		delete(doc, "ThumbprintList")
+		delete(doc, "Tags")
+		c.save("aws/providers/"+safe(strings.TrimPrefix(p.Arn[strings.Index(p.Arn, "/")+1:], "https://"))+".json", doc)
+	}
+	c.logf("  %d OIDC providers", len(provs.List))
+}
+
+func withProfile(args []string, profile string) []string {
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+	return args
 }
 
 // ---- GCP ----
