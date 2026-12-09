@@ -12,7 +12,7 @@ and flags over-trusted federation.
 them in the dev cluster, can become a GCP admin by requesting a token with the AWS
 audience. Red edges are cross-cloud token replay.*
 
-Status: v0.1.0, first release. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
+Status: v0.1.1. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation.
 
 ## Install
 
