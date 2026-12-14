@@ -1,0 +1,4 @@
+{"role": "wildcard-role", "policies": [
+  {"name": "AdministratorAccess", "arn": "arn:aws:iam::aws:policy/AdministratorAccess",
+   "document": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}}
+]}

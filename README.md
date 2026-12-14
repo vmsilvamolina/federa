@@ -43,9 +43,13 @@ bin/federa can-become snap/ -sa payments/api
 bin/federa can-become snap/ -sa spiffe://acme.example/ns/payments/sa/api
 bin/federa who-can    snap/ -principal gcp:analytics-admin
 
+# 4. Impact: what each principal can do, and who can become it
+bin/federa impact snap/
+
 # Try it on the sample data
 bin/federa scan testdata
 bin/federa who-can testdata -principal gcp:analytics-admin
+bin/federa impact testdata
 
 # Test one token (minted for AWS) against every cloud
 bin/federa scan testdata \
@@ -66,12 +70,52 @@ federated credential, so it opens principals in all three clouds.
 | `scan` | Findings for every principal. With `-sub` (+ `-issuer`, `-aud`) tests one token against every cloud. |
 | `can-become` | Every cloud principal a Kubernetes service account (or SPIFFE ID) can become, directly or through its SPIFFE ID. |
 | `who-can` | Every SPIFFE ID and Kubernetes service account that can become a cloud principal. |
+| `impact` | What each federated principal is allowed to do (admin, privesc, data, limited), and how many workloads can become it. `-min` sets the lowest impact listed (default `data`). |
 | `graph` | Renders the identity graph as Mermaid, Graphviz DOT or JSON; `-sa` / `-principal` focus it on paths from / to some nodes. |
 | `policy` | Generates Kyverno `ValidatingPolicy` resources that keep the findings from coming back. |
 
 `can-become` and `who-can` test **every audience** some trust accepts, not only the
 cloud default: anyone who can create a pod with a service account can request a
 projected token for any audience. The `AUDIENCES` column shows which ones work.
+
+## Impact
+
+A federation finding matters as much as what the principal can do. `collect`
+also reads the permissions of every federated principal, and federa ranks
+each one:
+
+| Impact | Meaning | AWS | GCP | Azure |
+|--------|---------|-----|-----|-------|
+| `admin` | Can change every resource in its scope | `*` on `*`; `NotAction` on `*` (PowerUserAccess) | `roles/owner`, `roles/editor` | Owner, Contributor; custom role with `*` |
+| `privesc` | Can grant itself other permissions or identities | `iam:PassRole`, `iam:Put*Policy`, `iam:Attach*Policy`, `iam:CreatePolicyVersion`, `iam:UpdateAssumeRolePolicy`, `sts:AssumeRole`, ... on all resources of a type | `projectIamAdmin`, `securityAdmin`, `serviceAccountTokenCreator`, `serviceAccountUser`, ...; custom roles with `setIamPolicy`, `actAs`, `getAccessToken`, `serviceAccountKeys.create`, ... | User Access Administrator, RBAC Administrator, Managed Identity Contributor / Operator, Virtual Machine Contributor; custom roles with `roleAssignments/write`, `federatedIdentityCredentials/write`, ... |
+| `data` | Reads secrets, keys or data across a scope | `secretsmanager:GetSecretValue`, `ssm:GetParameter*`, `kms:Decrypt`, `s3:GetObject`, `dynamodb:Scan` on all resources of a type | Secret Manager, Cloud KMS, Cloud Storage and BigQuery data roles | Key Vault and Storage data roles, Storage Account Contributor |
+| `limited` | Anything else | | | |
+| `none` | No permissions | | | |
+
+```console
+$ federa impact testdata
+IMPACT   PRINCIPAL            REACHABLE FROM                  PERMISSIONS
+admin    aws:wildcard-role    5 service accounts              AdministratorAccess: allows * on *
+admin    azure:legacy-app     5 service accounts              Contributor on /subscriptions/acme-prod
+admin    gcp:analytics-admin  5 service accounts              roles/editor on project acme
+privesc  aws:ci-deployer      -                               inline deploy-lambda: allows iam:PassRole on *
+data     azure:payments-kv    2 service accounts              Key Vault Secrets User on /subscriptions/acme-prod/resourceGroups/payments/providers/Microsoft.KeyVault/vaults/payments-kv
+data     gcp:infra-gcs        1 service account, 1 SPIFFE ID  roles/storage.objectAdmin on project acme
+data     gcp:payments-bq      2 service accounts              roles/bigquery.dataViewer on project acme
+```
+
+`can-become` shows the impact of each principal (`IMPACT` column), `graph`
+writes it under the principal's name, and FED010 flags every federated principal
+with `admin` or `privesc` impact, as critical when its trust is also weak
+(FED001, FED002, FED007).
+
+The impact is what the principal's own permissions allow, as far as the
+snapshot shows them. Not seen: AWS permissions boundaries, SCPs and resource
+policies (which can only narrow or widen it per resource); GCP roles inherited
+from folders and the organization, and grants on single resources; Azure
+assignments outside the collected subscriptions, and Entra ID directory roles
+or Microsoft Graph permissions of app registrations. Grants on named resources
+(one bucket, one vault) count as `limited` or `data`, never `admin`.
 
 ## Output formats
 
@@ -147,6 +191,9 @@ Notes:
 - Blocking on `FED006` (blast radius) is opt-in (`-block FED001,FED002,FED006`):
   it is often caused by something else (e.g. a shared issuer), and blocking
   would reject the principal's legitimate users.
+- `-block FED001,FED002,FED010` also rejects new ServiceAccounts bound to a
+  principal with `admin` or `privesc` impact (needs `*/permissions/`), so
+  binding a workload to an admin role needs an explicit exception.
 - The ClusterRole is emitted before the policies on purpose: Kyverno checks
   its permissions once, when a policy is created, so a policy applied before
   the role stays not-ready until it is recreated.
@@ -193,10 +240,14 @@ Snapshot file `spire/<name>.json`:
 | Source | Commands |
 |--------|----------|
 | Kubernetes | `kubectl get --raw /.well-known/openid-configuration`, `kubectl get serviceaccounts -A` |
-| AWS | `aws iam list-roles`, `aws iam list-open-id-connect-providers` / `get-open-id-connect-provider` (IAM `ListRoles`, `ListOpenIDConnectProviders`, `GetOpenIDConnectProvider`) |
-| GCP | `gcloud iam workload-identity-pools list` / `providers list`, `gcloud iam service-accounts list` / `get-iam-policy` |
-| Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list`, once per tenant. `az ad` uses the tenant of the active az account, so apps are skipped (with an error) for a subscription in another tenant: `az account set` to it first |
+| AWS | `aws iam list-roles`, `aws iam list-open-id-connect-providers` / `get-open-id-connect-provider` (IAM `ListRoles`, `ListOpenIDConnectProviders`, `GetOpenIDConnectProvider`). Permissions, per federated role: `list-attached-role-policies`, `get-policy` / `get-policy-version`, `list-role-policies` / `get-role-policy` |
+| GCP | `gcloud iam workload-identity-pools list` / `providers list`, `gcloud iam service-accounts list` / `get-iam-policy`. Permissions: `gcloud projects get-iam-policy`, `gcloud iam roles describe` for the custom roles it binds |
+| Azure | `az identity list`, `az identity federated-credential list`; with `--azure-apps`: `az ad app list`, `az ad app federated-credential list`, once per tenant. `az ad` uses the tenant of the active az account, so apps are skipped (with an error) for a subscription in another tenant: `az account set` to it first. Permissions: `az role assignment list --all --include-inherited`, `az role definition list --custom-role-only true`, and `az ad sp list` for the service principal of each app |
 | SPIRE | `kubectl exec <spire-server pod> -- spire-server entry show -output json`; with per-pod entries, `kubectl get pods -A` on each attested cluster. Pod `spire-server-0`, container `spire-server`; the namespace is found with `kubectl get pods -A --field-selector metadata.name=spire-server-0` (`spire-mgmt` in the hardened chart quickstart), else `spire-server` |
+
+`-permissions=false` skips the permission commands; the impact is then unknown.
+The cloud permissions all fit in the read-only roles: AWS `SecurityAudit`, GCP
+`roles/iam.securityReviewer`, Azure `Reader`.
 
 For Kubernetes, the only permission `collect` needs is `list serviceaccounts`
 cluster-wide (SPIRE also needs `list pods` and `create pods/exec` in the
@@ -224,7 +275,10 @@ rules:
 | `--azure F` | Azure | `az identity federated-credential list` / `az ad app federated-credential list` |
 | `--k8s F` | Kubernetes | cluster file as written by `collect` (`name`, `issuer`, `serviceAccounts`) |
 | `--spire F` | SPIRE | SPIRE file (`name`, `issuer`, `clusters`, `entries`) |
-| `DIR` | all | folder with `k8s/`, `spire/`, `aws/`, `aws/providers/`, `gcp/`, `gcp/providers/`, `azure/` |
+| `DIR/aws/permissions/` | AWS | `{"role": R, "policies": [{"name", "arn", "document"}]}`: the role's managed (`arn` set) and inline policies; optional |
+| `DIR/gcp/permissions/` | GCP | `{"project": P, "policy": <gcloud projects get-iam-policy P>, "customRoles": {"projects/P/roles/X": [permissions]}}`; optional |
+| `DIR/azure/permissions/` | Azure | `{"subscription": S, "assignments": <az role assignment list>, "customRoles": <az role definition list>}`; principals are matched by the `objectId` in `_meta/manifest.json`; optional |
+| `DIR` | all | folder with `k8s/`, `spire/`, `aws/`, `aws/providers/`, `gcp/`, `gcp/providers/`, `azure/`, `*/permissions/` |
 
 The principal name is the file name without the extension.
 
@@ -246,6 +300,12 @@ Graph checks (need cluster snapshots in `k8s/` or SPIRE snapshots in `spire/`; a
 | FED006 | high | Principal reachable from more than `-blast-radius` SAs (default 5) or from more than one namespace |
 | FED008 | medium | Trusted issuer matches no collected cluster or SPIRE server (and is not a known CI issuer or a cloud identity provider such as Entra ID, which Azure AI Foundry agent identities trust): uncollected source, or a dangling trust to a deleted cluster |
 | FED009 | high | SPIRE entry gives a SPIFFE ID to every SA of a namespace (no `k8s:sa` or pod selector), and that ID can become cloud principals |
+
+Impact check (needs `*/permissions/`):
+
+| ID | Severity | Rule |
+|----|----------|------|
+| FED010 | high; critical with FED001, FED002 or FED007 on the same principal | Federated principal with `admin` or `privesc` impact: whoever can become it controls its scope |
 
 AWS STS rejects a token whose `aud` is not one of the OIDC provider's client IDs
 before it reads the trust policy. With `aws/providers/` in the snapshot, federa
@@ -290,7 +350,10 @@ keeps it):
 publishes an OIDC issuer (discovery document and JWKS) in a public S3 bucket,
 starts a kind cluster with that issuer, and creates IAM roles, Entra managed
 identities, an Entra app registration and, in a new GCP project, Workload Identity pools and service
-accounts that trust it, with no permissions attached. `test` runs `collect`
+accounts that trust it. Their permissions only reach the lab itself (an
+inline policy on the issuer bucket, `iam:PassRole` limited to a service that
+does not exist, roles on the lab resource group and project), so `test` can
+check `impact` too. `test` runs `collect`
 and `scan`, then mints a token for every service account and audience and
 exchanges it with AWS STS, Entra ID and Google STS (then impersonates the
 service account), comparing each result with

@@ -49,6 +49,9 @@ const (
 	// FED009: a SPIRE registration entry gives a SPIFFE ID to every service
 	// account of a namespace, and that ID can become cloud principals.
 	FED009 = "FED009"
+	// FED010: a federated principal holds admin or privilege-escalation
+	// permissions, so whoever can become it controls its scope.
+	FED010 = "FED010"
 )
 
 // K8s and SPIFFE are used as the Cloud of findings about clusters, service
@@ -264,6 +267,8 @@ var Rules = []Rule{
 		"Collect the missing source, or remove the trust if the cluster is gone: a dangling self-hosted issuer URL can be re-registered by someone else.", SevMedium},
 	{FED009, "namespace-wide-spiffe-entry", "SPIRE entry gives a cloud-capable SPIFFE ID to a whole namespace",
 		"Add a k8s:sa (or pod) selector to the registration entry so only the intended workload receives the SVID.", SevHigh},
+	{FED010, "privileged-federated-principal", "Federated principal holds admin or privilege-escalation permissions",
+		"Give workload principals only the permissions they need. A federated principal that can administer its scope or grant itself more turns any trust weakness, or any compromised workload that can become it, into control of the account, project or subscription.", SevHigh},
 }
 
 // RuleByID returns the rule for an ID.

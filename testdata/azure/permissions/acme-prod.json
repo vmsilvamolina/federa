@@ -1,0 +1,8 @@
+{"subscription": "acme-prod", "assignments": [
+  {"principalId": "aaaaaaaa-0000-0000-0000-000000000001", "roleDefinitionName": "Key Vault Secrets User",
+   "roleDefinitionId": "/subscriptions/acme-prod/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6",
+   "scope": "/subscriptions/acme-prod/resourceGroups/payments/providers/Microsoft.KeyVault/vaults/payments-kv"},
+  {"principalId": "aaaaaaaa-0000-0000-0000-000000000002", "roleDefinitionName": "Contributor",
+   "roleDefinitionId": "/subscriptions/acme-prod/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c",
+   "scope": "/subscriptions/acme-prod"}
+]}

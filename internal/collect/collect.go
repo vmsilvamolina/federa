@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/vmsilvamolina/federa/internal/aws"
+	"github.com/vmsilvamolina/federa/internal/azure"
 	"github.com/vmsilvamolina/federa/internal/gcp"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
 	"github.com/vmsilvamolina/federa/internal/spire"
@@ -61,9 +62,13 @@ type Options struct {
 	GCPProjects        []string
 	AzureSubscriptions []string
 	AzureApps          bool // also scan app registrations (slow in large tenants)
-	SPIRE              []SPIRETarget
-	Run                Runner
-	Log                io.Writer
+	// SkipPermissions skips what the federated principals are allowed to
+	// do (IAM policies, project IAM policies, role assignments), which
+	// federa uses for their impact.
+	SkipPermissions bool
+	SPIRE           []SPIRETarget
+	Run             Runner
+	Log             io.Writer
 }
 
 // Manifest records what was collected; stored at _meta/manifest.json.
@@ -80,6 +85,9 @@ type Principal struct {
 	Cloud string `json:"cloud"`
 	Name  string `json:"name"`
 	ID    string `json:"id"`
+	// ObjectID is the Entra object ID of an Azure principal (the managed
+	// identity's or the app's service principal), which role assignments name.
+	ObjectID string `json:"objectId,omitempty"`
 }
 
 type collector struct {
@@ -88,6 +96,8 @@ type collector struct {
 	errs []error
 	// appTenants are the Entra tenants whose app registrations were collected.
 	appTenants map[string]bool
+	// awsPolicies caches managed policy documents by ARN.
+	awsPolicies map[string]json.RawMessage
 }
 
 func Collect(ctx context.Context, opts Options) (*Manifest, error) {
@@ -237,6 +247,7 @@ func (c *collector) aws(ctx context.Context, profile string) {
 		return
 	}
 	n := 0
+	var federated []string
 	for _, role := range res.Roles {
 		var name, arn string
 		_ = json.Unmarshal(role["RoleName"], &name)
@@ -249,9 +260,15 @@ func (c *collector) aws(ctx context.Context, profile string) {
 		}
 		c.save("aws/"+safe(name)+".json", doc)
 		c.man.Principals = append(c.man.Principals, Principal{Cloud: "aws", Name: safe(name), ID: arn})
+		federated = append(federated, name)
 		n++
 	}
 	c.logf("  %d roles, %d with OIDC federation", len(res.Roles), n)
+	if !c.opts.SkipPermissions {
+		for _, name := range federated {
+			c.awsRolePermissions(ctx, profile, name)
+		}
+	}
 
 	// The providers' client IDs limit the audiences STS accepts.
 	var provs struct {
@@ -273,6 +290,51 @@ func (c *collector) aws(ctx context.Context, profile string) {
 		c.save("aws/providers/"+safe(strings.TrimPrefix(p.Arn[strings.Index(p.Arn, "/")+1:], "https://"))+".json", doc)
 	}
 	c.logf("  %d OIDC providers", len(provs.List))
+}
+
+// awsRolePermissions saves the managed and inline policies of a role.
+func (c *collector) awsRolePermissions(ctx context.Context, profile, role string) {
+	run := func(v any, args ...string) bool {
+		return c.run(ctx, v, "aws", withProfile(append(append([]string{"iam"}, args...), "--output", "json"), profile)...)
+	}
+	rp := aws.RolePermissions{Role: safe(role), Policies: []aws.PolicyDoc{}}
+	var attached struct {
+		AttachedPolicies []struct{ PolicyName, PolicyArn string }
+	}
+	if !run(&attached, "list-attached-role-policies", "--role-name", role) {
+		return
+	}
+	for _, p := range attached.AttachedPolicies {
+		doc, ok := c.awsPolicies[p.PolicyArn]
+		if !ok {
+			var pol struct {
+				Policy struct{ DefaultVersionId string }
+			}
+			var ver struct {
+				PolicyVersion struct{ Document json.RawMessage }
+			}
+			if !run(&pol, "get-policy", "--policy-arn", p.PolicyArn) ||
+				!run(&ver, "get-policy-version", "--policy-arn", p.PolicyArn, "--version-id", pol.Policy.DefaultVersionId) {
+				continue
+			}
+			doc = ver.PolicyVersion.Document
+			if c.awsPolicies == nil {
+				c.awsPolicies = map[string]json.RawMessage{}
+			}
+			c.awsPolicies[p.PolicyArn] = doc
+		}
+		rp.Policies = append(rp.Policies, aws.PolicyDoc{Name: p.PolicyName, ARN: p.PolicyArn, Document: doc})
+	}
+	var inline struct{ PolicyNames []string }
+	if run(&inline, "list-role-policies", "--role-name", role) {
+		for _, name := range inline.PolicyNames {
+			var rpol struct{ PolicyDocument json.RawMessage }
+			if run(&rpol, "get-role-policy", "--role-name", role, "--policy-name", name) {
+				rp.Policies = append(rp.Policies, aws.PolicyDoc{Name: name, Document: rpol.PolicyDocument})
+			}
+		}
+	}
+	c.save("aws/permissions/"+safe(role)+".json", rp)
 }
 
 func withProfile(args []string, profile string) []string {
@@ -325,6 +387,38 @@ func (c *collector) gcp(ctx context.Context, project string) {
 		n++
 	}
 	c.logf("  %d service accounts, %d with federated members", len(sas), n)
+	if n > 0 && !c.opts.SkipPermissions {
+		c.gcpProjectPermissions(ctx, project)
+	}
+}
+
+// gcpProjectPermissions saves the project IAM policy and the permissions of
+// the custom roles it binds.
+func (c *collector) gcpProjectPermissions(ctx context.Context, project string) {
+	pp := gcp.ProjectPermissions{Project: project}
+	if !c.run(ctx, &pp.Policy, "gcloud", "projects", "get-iam-policy", project, "--format=json") {
+		return
+	}
+	for _, role := range pp.Policy.CustomRoleNames() {
+		parts := strings.Split(role, "/") // projects/P/roles/R or organizations/O/roles/R
+		if len(parts) != 4 || parts[2] != "roles" {
+			continue
+		}
+		scope := "--project"
+		if parts[0] == "organizations" {
+			scope = "--organization"
+		}
+		var def struct {
+			IncludedPermissions []string `json:"includedPermissions"`
+		}
+		if c.run(ctx, &def, "gcloud", "iam", "roles", "describe", parts[3], scope, parts[1], "--format=json") {
+			if pp.CustomRoles == nil {
+				pp.CustomRoles = map[string][]string{}
+			}
+			pp.CustomRoles[role] = def.IncludedPermissions
+		}
+	}
+	c.save("gcp/permissions/"+safe(project)+".json", pp)
 }
 
 // ---- Azure ----
@@ -332,11 +426,33 @@ func (c *collector) gcp(ctx context.Context, project string) {
 func (c *collector) azure(ctx context.Context, sub string) {
 	c.logf("azure %s", sub)
 	c.man.Sources = append(c.man.Sources, "azure:"+sub)
+	c.azureIdentities(ctx, sub)
+	if c.opts.AzureApps {
+		c.azureApps(ctx, sub)
+	}
+	if !c.opts.SkipPermissions {
+		c.azurePermissions(ctx, sub)
+	}
+}
 
+// azurePermissions saves the subscription's role assignments, inherited
+// ones included, and its custom roles.
+func (c *collector) azurePermissions(ctx context.Context, sub string) {
+	sp := azure.SubscriptionPermissions{Subscription: sub}
+	if !c.run(ctx, &sp.Assignments, "az", "role", "assignment", "list", "--all", "--include-inherited", "--subscription", sub, "-o", "json") ||
+		!c.run(ctx, &sp.CustomRoles, "az", "role", "definition", "list", "--custom-role-only", "true", "--subscription", sub, "-o", "json") {
+		return
+	}
+	c.logf("  %d role assignments", len(sp.Assignments))
+	c.save("azure/permissions/"+safe(sub)+".json", sp)
+}
+
+func (c *collector) azureIdentities(ctx context.Context, sub string) {
 	var ids []struct {
 		Name          string `json:"name"`
 		ResourceGroup string `json:"resourceGroup"`
 		ClientID      string `json:"clientId"`
+		PrincipalID   string `json:"principalId"`
 	}
 	if c.run(ctx, &ids, "az", "identity", "list", "--subscription", sub, "-o", "json") {
 		n := 0
@@ -347,15 +463,14 @@ func (c *collector) azure(ctx context.Context, sub string) {
 				continue
 			}
 			c.save("azure/"+safe(id.Name)+".json", creds)
-			c.man.Principals = append(c.man.Principals, Principal{Cloud: "azure", Name: safe(id.Name), ID: id.ClientID})
+			c.man.Principals = append(c.man.Principals, Principal{Cloud: "azure", Name: safe(id.Name), ID: id.ClientID, ObjectID: id.PrincipalID})
 			n++
 		}
 		c.logf("  %d managed identities, %d with federated credentials", len(ids), n)
 	}
+}
 
-	if !c.opts.AzureApps {
-		return
-	}
+func (c *collector) azureApps(ctx context.Context, sub string) {
 	// az ad reads the tenant of the active az account, whatever --subscription
 	// says: collect apps only when that is the subscription's tenant, and once
 	// per tenant.
@@ -394,7 +509,15 @@ func (c *collector) azure(ctx context.Context, sub string) {
 		}
 		name := safe("app-" + app.DisplayName)
 		c.save("azure/"+name+".json", creds)
-		c.man.Principals = append(c.man.Principals, Principal{Cloud: "azure", Name: name, ID: app.AppID})
+		pr := Principal{Cloud: "azure", Name: name, ID: app.AppID}
+		if !c.opts.SkipPermissions {
+			// Role assignments name the app's service principal.
+			var sps []string
+			if c.run(ctx, &sps, "az", "ad", "sp", "list", "--filter", "appId eq '"+app.AppID+"'", "--query", "[].id", "-o", "json") && len(sps) == 1 {
+				pr.ObjectID = sps[0]
+			}
+		}
+		c.man.Principals = append(c.man.Principals, pr)
 		n++
 	}
 	c.logf("  %d app registrations, %d with federated credentials", len(apps), n)

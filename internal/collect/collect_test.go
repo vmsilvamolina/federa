@@ -44,6 +44,15 @@ var fakeCLI = map[string]string{
 			"Condition":{"StringEquals":{"oidc.eks.us-east-1.amazonaws.com/id/ABC:sub":"system:serviceaccount:payments:api","oidc.eks.us-east-1.amazonaws.com/id/ABC:aud":"sts.amazonaws.com"}}}]}},
 		{"RoleName":"ec2-role","Arn":"arn:aws:iam::1:role/ec2-role","AssumeRolePolicyDocument":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}}]}`,
 
+	"aws iam list-attached-role-policies --role-name payments-s3 --output json": `{"AttachedPolicies":[
+		{"PolicyName":"AmazonS3ReadOnlyAccess","PolicyArn":"arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"}]}`,
+	"aws iam get-policy --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess --output json": `{"Policy":{"DefaultVersionId":"v3"}}`,
+	"aws iam get-policy-version --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess --version-id v3 --output json": `{"PolicyVersion":{
+		"Document":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:Get*","s3:List*"],"Resource":"*"}]}}}`,
+	"aws iam list-role-policies --role-name payments-s3 --output json": `{"PolicyNames":["assume-any"]}`,
+	"aws iam get-role-policy --role-name payments-s3 --policy-name assume-any --output json": `{"PolicyDocument":{"Version":"2012-10-17",
+		"Statement":{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::1:role/*"}}}`,
+
 	"aws iam list-open-id-connect-providers --output json": `{"OpenIDConnectProviderList":[{"Arn":"arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC"}]}`,
 	"aws iam get-open-id-connect-provider --open-id-connect-provider-arn arn:aws:iam::1:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC --output json": `{
 		"Url":"oidc.eks.us-east-1.amazonaws.com/id/ABC","ClientIDList":["sts.amazonaws.com"],"ThumbprintList":["x"],"Tags":[]}`,
@@ -57,12 +66,17 @@ var fakeCLI = map[string]string{
 		"members":["principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/eks/*"]}]}`,
 	"gcloud iam service-accounts get-iam-policy plain@acme.iam.gserviceaccount.com --project acme --format=json": `{"bindings":[{"role":"roles/viewer","members":["user:a@b.c"]}]}`,
 
+	"gcloud projects get-iam-policy acme --format=json": `{"bindings":[
+		{"role":"roles/bigquery.dataViewer","members":["serviceAccount:bq@acme.iam.gserviceaccount.com"]},
+		{"role":"projects/acme/roles/keyMaker","members":["serviceAccount:bq@acme.iam.gserviceaccount.com"]}]}`,
+	"gcloud iam roles describe keyMaker --project acme --format=json": `{"includedPermissions":["iam.serviceAccountKeys.create","iam.serviceAccounts.list"]}`,
+
 	"kubectl --context prod -n spire-server exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -output json": `{"entries":[
 		{"id":"e1","spiffe_id":{"trust_domain":"example.org","path":"/ns/payments/sa/api"},
 		 "parent_id":{"trust_domain":"example.org","path":"/spire/agent/k8s_psat/prod/n1"},
 		 "selectors":[{"type":"k8s","value":"ns:payments"},{"type":"k8s","value":"sa:api"}]}]}`,
 
-	"az identity list --subscription sub1 -o json": `[{"name":"kv-reader","resourceGroup":"rg","clientId":"cid-1"},{"name":"unused","resourceGroup":"rg","clientId":"cid-2"}]`,
+	"az identity list --subscription sub1 -o json": `[{"name":"kv-reader","resourceGroup":"rg","clientId":"cid-1","principalId":"oid-1"},{"name":"unused","resourceGroup":"rg","clientId":"cid-2"}]`,
 	"az identity federated-credential list --identity-name kv-reader --resource-group rg --subscription sub1 -o json": `[
 		{"name":"eks","issuer":"` + issuer + `","subject":"system:serviceaccount:payments:api","audiences":["api://AzureADTokenExchange"]}]`,
 	"az identity federated-credential list --identity-name unused --resource-group rg --subscription sub1 -o json": `[]`,
@@ -73,6 +87,16 @@ var fakeCLI = map[string]string{
 	"az account show --subscription other -o json":                                                                 `{"tenantId":"t2"}`,
 	"az account show -o json":                                                                                      `{"tenantId":"t1"}`,
 	"az ad app list --all --query [].{appId:appId,displayName:displayName} -o json":                                `[{"appId":"app-1","displayName":"deployer"}]`,
+	"az role assignment list --all --include-inherited --subscription sub1 -o json": `[
+		{"principalId":"oid-1","roleDefinitionName":"Key Vault Secrets User","roleDefinitionId":"/providers/Microsoft.Authorization/roleDefinitions/4633458b","scope":"/subscriptions/sub1/resourceGroups/rg"},
+		{"principalId":"oid-app","roleDefinitionName":"Deployer","roleDefinitionId":"/subscriptions/sub1/providers/Microsoft.Authorization/roleDefinitions/c0ffee","scope":"/subscriptions/sub1"}]`,
+	"az role assignment list --all --include-inherited --subscription sub2 -o json":  `[]`,
+	"az role assignment list --all --include-inherited --subscription other -o json": `[]`,
+	"az role definition list --custom-role-only true --subscription sub1 -o json": `[{"name":"c0ffee","roleName":"Deployer",
+		"permissions":[{"actions":["Microsoft.Authorization/*"],"notActions":[],"dataActions":[],"notDataActions":[]}]}]`,
+	"az role definition list --custom-role-only true --subscription sub2 -o json":  `[]`,
+	"az role definition list --custom-role-only true --subscription other -o json": `[]`,
+	"az ad sp list --filter appId eq 'app-1' --query [].id -o json":                `["oid-app"]`,
 	"az ad app federated-credential list --id app-1 -o json": `[
 		{"name":"gh","issuer":"https://token.actions.githubusercontent.com","subject":"repo:acme/app:ref:refs/heads/main","audiences":["api://AzureADTokenExchange"]}]`,
 }
@@ -138,6 +162,37 @@ func TestCollectAndGraph(t *testing.T) {
 	who := g.In("gcp:bq@acme.iam.gserviceaccount.com")
 	if len(who) != 2 {
 		t.Errorf("who-can bq: want 2 SAs, got %+v", who)
+	}
+
+	// Permissions give each principal its impact.
+	imp := snap.Impacts()
+	for node, want := range map[string]string{
+		"aws:payments-s3":                     "privesc", // sts:AssumeRole on role/*, over s3:Get* on *
+		"gcp:bq@acme.iam.gserviceaccount.com": "privesc", // custom role with iam.serviceAccountKeys.create
+		"azure:kv-reader":                     "data",    // Key Vault Secrets User
+	} {
+		if got := imp[node].Tier.String(); got != want {
+			t.Errorf("impact of %s: got %s want %s (%+v)", node, got, want, imp[node])
+		}
+	}
+	if n := g.Nodes["azure:kv-reader"]; n.Attrs["impact"] != "data" || !strings.Contains(n.Attrs["permissions"], "Key Vault Secrets User") {
+		t.Errorf("graph node should carry the impact: %+v", n)
+	}
+}
+
+func TestCollectSkipPermissions(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Collect(context.Background(), Options{
+		Out: dir, AWSProfiles: []string{""}, GCPProjects: []string{"acme"}, AzureSubscriptions: []string{"sub1"},
+		SkipPermissions: true, Run: fakeRun,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files snapshot.Files
+	_ = files.Discover(dir)
+	if n := len(files.AWSPermissions) + len(files.GCPPermissions) + len(files.AzurePermissions); n != 0 {
+		t.Errorf("permissions collected with SkipPermissions: %+v", files)
 	}
 }
 
@@ -244,5 +299,13 @@ func TestCollectAzureAppsPerTenant(t *testing.T) {
 	}
 	if apps != 1 {
 		t.Errorf("app registration collected %d times, want once: %+v", apps, man.Principals)
+	}
+
+	var files snapshot.Files
+	_ = files.Discover(dir)
+	snap, _ := snapshot.Load(files)
+	// The custom role grants Microsoft.Authorization/*: roleAssignments/write.
+	if im := snap.Impacts()["azure:app-deployer"]; im.Tier.String() != "privesc" {
+		t.Errorf("app impact through its service principal: %+v", im)
 	}
 }

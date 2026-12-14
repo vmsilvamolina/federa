@@ -41,6 +41,7 @@ func (s *Snapshot) Graph() *graph.Graph {
 	for _, id := range s.Azure {
 		g.AddNode(graph.Node{ID: PrincipalID(fed.Azure, id.Name), Kind: graph.KindCloudPrincipal, Cloud: string(fed.Azure)})
 	}
+	annotateImpact(g, s.Impacts())
 
 	auds := s.Audiences()
 	ev := s.evaluator()
@@ -170,6 +171,10 @@ type Reach struct {
 	Audiences []string `json:"audiences,omitempty"`
 	Via       string   `json:"via,omitempty"`
 	Note      string   `json:"note,omitempty"`
+	// Impact and Permissions describe what the endpoint, when it is a cloud
+	// principal with collected permissions, is allowed to do.
+	Impact      string `json:"impact,omitempty"`
+	Permissions string `json:"permissions,omitempty"`
 }
 
 // chain combines two hops: the path is only as strong as its weakest edge.
@@ -211,6 +216,10 @@ func CanBecome(g *graph.Graph, from string) []Reach {
 				}
 			}
 		}
+	}
+	for i := range out {
+		attrs := g.Nodes[out[i].Node].Attrs
+		out[i].Impact, out[i].Permissions = attrs["impact"], attrs["permissions"]
 	}
 	sortReach(out)
 	return out

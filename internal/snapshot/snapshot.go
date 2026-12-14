@@ -9,6 +9,9 @@
 //	gcp/providers/<pool>.json    WIF providers
 //	azure/<identity>.json        federated identity credentials
 //	spire/<server>.json          SPIRE issuer + registration entries
+//	aws/permissions/<role>.json  policies attached to the role (impact)
+//	gcp/permissions/<project>.json  project IAM policy (impact)
+//	azure/permissions/<sub>.json role assignments (impact)
 package snapshot
 
 import (
@@ -33,6 +36,8 @@ type Files struct {
 	K8s, AWS, AWSProviders, GCP, GCPProviders, Azure []string
 	SPIRE                                            []string
 	Manifests                                        []string
+	// Permissions of the principals, for their impact.
+	AWSPermissions, GCPPermissions, AzurePermissions []string
 }
 
 func (f Files) Empty() bool {
@@ -53,6 +58,12 @@ func (f *Files) Discover(dir string) error {
 		switch {
 		case parent == "_meta" && filepath.Base(p) == "manifest.json":
 			f.Manifests = append(f.Manifests, p)
+		case parent == "permissions" && grand == "aws":
+			f.AWSPermissions = append(f.AWSPermissions, p)
+		case parent == "permissions" && grand == "gcp":
+			f.GCPPermissions = append(f.GCPPermissions, p)
+		case parent == "permissions" && grand == "azure":
+			f.AzurePermissions = append(f.AzurePermissions, p)
 		case parent == "providers" && grand == "aws":
 			f.AWSProviders = append(f.AWSProviders, p)
 		case parent == "providers" && grand == "gcp":
@@ -114,6 +125,13 @@ type Snapshot struct {
 	// PrincipalIDs maps cloud identifiers used in annotations (role ARN,
 	// SA email, client ID) to snapshot principal names. From _meta/manifest.json.
 	PrincipalIDs map[string]string
+	// ObjectIDs maps Azure principal node IDs to their Entra object ID
+	// (from _meta/manifest.json), to find their role assignments.
+	ObjectIDs map[string]string
+	// Permissions of the principals, for Impacts.
+	AWSPermissions   map[string]*aws.RolePermissions // by role name
+	GCPPermissions   []gcp.ProjectPermissions
+	AzurePermissions []azure.SubscriptionPermissions
 	// Sources maps "cloud:name" (and "spiffe:<id>", "k8s:<cluster>") to the
 	// file it was loaded from, for report locations.
 	Sources map[string]string
@@ -153,10 +171,11 @@ func Load(f Files) (*Snapshot, error) {
 		}
 	}
 	s.PrincipalIDs = map[string]string{}
+	s.ObjectIDs = map[string]string{}
 	for _, p := range f.Manifests {
 		if b, ok := read(p); ok {
 			var m struct {
-				Principals []struct{ Cloud, Name, ID string } `json:"principals"`
+				Principals []struct{ Cloud, Name, ID, ObjectID string } `json:"principals"`
 			}
 			if err := json.Unmarshal(b, &m); err != nil {
 				fail(p, err)
@@ -164,6 +183,9 @@ func Load(f Files) (*Snapshot, error) {
 			}
 			for _, pr := range m.Principals {
 				s.PrincipalIDs[pr.ID] = PrincipalID(fed.Cloud(pr.Cloud), pr.Name)
+				if pr.ObjectID != "" {
+					s.ObjectIDs[PrincipalID(fed.Cloud(pr.Cloud), pr.Name)] = pr.ObjectID
+				}
 			}
 		}
 	}
@@ -186,6 +208,39 @@ func Load(f Files) (*Snapshot, error) {
 				continue
 			}
 			s.AWSProviders = append(s.AWSProviders, *pv)
+		}
+	}
+	for _, p := range f.AWSPermissions {
+		if b, ok := read(p); ok {
+			rp, err := aws.ParseRolePermissions(b)
+			if err != nil {
+				fail(p, err)
+				continue
+			}
+			if s.AWSPermissions == nil {
+				s.AWSPermissions = map[string]*aws.RolePermissions{}
+			}
+			s.AWSPermissions[rp.Role] = rp
+		}
+	}
+	for _, p := range f.GCPPermissions {
+		if b, ok := read(p); ok {
+			pp, err := gcp.ParseProjectPermissions(b)
+			if err != nil {
+				fail(p, err)
+				continue
+			}
+			s.GCPPermissions = append(s.GCPPermissions, *pp)
+		}
+	}
+	for _, p := range f.AzurePermissions {
+		if b, ok := read(p); ok {
+			sp, err := azure.ParseSubscriptionPermissions(b)
+			if err != nil {
+				fail(p, err)
+				continue
+			}
+			s.AzurePermissions = append(s.AzurePermissions, *sp)
 		}
 	}
 	for _, p := range f.GCPProviders {
@@ -259,6 +314,7 @@ func (s *Snapshot) Findings() []fed.Finding {
 	for _, id := range s.Azure {
 		out = append(out, azure.Analyze(id.Name, id.Credentials)...)
 	}
+	out = append(out, s.privilegedPrincipals(out)...)
 	return dedupe(out)
 }
 

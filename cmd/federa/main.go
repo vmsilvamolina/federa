@@ -15,6 +15,8 @@ import (
 
 	"github.com/vmsilvamolina/federa/internal/collect"
 	"github.com/vmsilvamolina/federa/internal/fed"
+	"github.com/vmsilvamolina/federa/internal/graph"
+	"github.com/vmsilvamolina/federa/internal/perm"
 	"github.com/vmsilvamolina/federa/internal/policy"
 	"github.com/vmsilvamolina/federa/internal/report"
 	"github.com/vmsilvamolina/federa/internal/snapshot"
@@ -28,6 +30,7 @@ Commands:
   scan        Report federation findings; with -sub, test one token everywhere
   can-become  Cloud principals a Kubernetes service account can become
   who-can     Kubernetes service accounts that can become a cloud principal
+  impact      What each federated principal can do, and which workloads can become it
   graph       Render the identity graph (Mermaid, Graphviz DOT, JSON)
   policy      Generate Kyverno policies that keep the findings from coming back
   version     Print the version
@@ -39,7 +42,8 @@ Exit codes: 0 clean, 3 findings / matches, 1 error, 2 usage.
 
 const inputsHelp = `
 Inputs: snapshot DIRs (from 'federa collect' or hand-made, with k8s/, spire/,
-aws/, gcp/, gcp/providers/, azure/ subfolders) and/or single files:
+aws/, aws/providers/, gcp/, gcp/providers/, azure/ and */permissions/
+subfolders) and/or single files:
   --k8s F --spire F --aws F --gcp F --gcp-provider F --azure F
 `
 
@@ -61,6 +65,7 @@ func main() {
 		"scan":       runScan,
 		"can-become": runCanBecome,
 		"who-can":    runWhoCan,
+		"impact":     runImpact,
 		"graph":      runGraph,
 		"policy":     runPolicy,
 	}
@@ -150,6 +155,7 @@ func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
 	fl.Var((*multiFlag)(&opts.GCPProjects), "gcp-project", "GCP project ID (repeatable)")
 	fl.Var((*multiFlag)(&opts.AzureSubscriptions), "azure-subscription", "Azure subscription ID or name (repeatable)")
 	fl.BoolVar(&opts.AzureApps, "azure-apps", false, "also scan Entra app registrations (slow in large tenants)")
+	perms := fl.Bool("permissions", true, "also collect what the federated principals can do (IAM policies, project IAM policy, role assignments) for their impact")
 	var sp collect.SPIRETarget
 	var spClusters multiFlag
 	fl.StringVar(&sp.Context, "spire-context", "", "kube context where spire-server runs")
@@ -182,6 +188,7 @@ func runCollect(ctx context.Context, args []string, out, errOut io.Writer) int {
 			opts.AWSProfiles[i] = ""
 		}
 	}
+	opts.SkipPermissions = !*perms
 	opts.Log = errOut
 	man, err := collect.Collect(ctx, opts)
 	fmt.Fprintf(out, "Snapshot written to %s: %d sources, %d federated principals.\n", opts.Out, len(man.Sources), len(man.Principals))
@@ -296,7 +303,7 @@ func runCanBecome(_ context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "service account or SPIFFE ID %q not found\n", *ref)
 		return 1
 	}
-	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.CanBecome(g, id) }, "can become")
+	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.CanBecome(g, id) }, "can become", g)
 }
 
 func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
@@ -327,10 +334,131 @@ func runWhoCan(_ context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "principal %q not found\n", *ref)
 		return 1
 	}
-	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.WhoCan(g, id) }, "can be assumed by")
+	return printReach(out, *format, ids, func(id string) []snapshot.Reach { return snapshot.WhoCan(g, id) }, "can be assumed by", g)
 }
 
-func printReach(out io.Writer, format string, ids []string, query func(string) []snapshot.Reach, verb string) int {
+// ---- impact ----
+
+func runImpact(_ context.Context, args []string, out, errOut io.Writer) int {
+	fl := newFlagSet("impact", "[DIR...] [-min none|limited|data|privesc|admin] [-o table|json]", errOut)
+	var in inputFlags
+	in.register(fl)
+	minFlag := fl.String("min", "data", "only principals at or above this impact")
+	format := fl.String("o", "table", "output: table|json")
+	dirs, err := parseInterleaved(fl, args)
+	if err != nil {
+		return 2
+	}
+	min, err := perm.ParseTier(*minFlag)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
+	if *format != "table" && *format != "json" {
+		fmt.Fprintf(errOut, "unknown output %q\n", *format)
+		return 2
+	}
+	snap, ok := in.load(dirs, errOut)
+	if !ok {
+		return 2
+	}
+	g := snap.Graph()
+	imps := snap.Impacts()
+
+	type row struct {
+		Principal     string       `json:"principal"`
+		Impact        perm.Tier    `json:"impact"`
+		Grants        []perm.Grant `json:"grants,omitempty"`
+		ReachableFrom []string     `json:"reachableFrom"`
+	}
+	var rows []row
+	unknown := 0
+	reached := false
+	for _, id := range g.NodesOfKind(graph.KindCloudPrincipal) {
+		im, ok := imps[id]
+		if !ok {
+			unknown++
+			continue
+		}
+		if im.Tier < min {
+			continue
+		}
+		from := []string{}
+		seen := map[string]bool{}
+		for _, r := range snapshot.WhoCan(g, id) {
+			if !seen[r.Node] {
+				seen[r.Node] = true
+				from = append(from, r.Node)
+			}
+		}
+		reached = reached || len(from) > 0
+		rows = append(rows, row{Principal: id, Impact: im.Tier, Grants: im.Grants, ReachableFrom: from})
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Impact != rows[j].Impact {
+			return rows[i].Impact > rows[j].Impact
+		}
+		if len(rows[i].ReachableFrom) != len(rows[j].ReachableFrom) {
+			return len(rows[i].ReachableFrom) > len(rows[j].ReachableFrom)
+		}
+		return rows[i].Principal < rows[j].Principal
+	})
+	if unknown > 0 {
+		fmt.Fprintf(errOut, "%d principal(s) without collected permissions: impact unknown\n", unknown)
+	}
+
+	if *format == "json" {
+		if rows == nil {
+			rows = []row{}
+		}
+		writeJSON(out, rows)
+	} else if len(rows) == 0 {
+		fmt.Fprintf(out, "No principals with impact %s or above.\n", min)
+	} else {
+		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "IMPACT\tPRINCIPAL\tREACHABLE FROM\tPERMISSIONS")
+		for _, r := range rows {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Impact, r.Principal, describeReach(g, r.ReachableFrom),
+				perm.Impact{Tier: r.Impact, Grants: r.Grants}.Summary())
+		}
+		tw.Flush()
+	}
+	if reached {
+		return 3
+	}
+	return 0
+}
+
+// describeReach counts the service accounts and SPIFFE IDs in ids.
+func describeReach(g *graph.Graph, ids []string) string {
+	if len(ids) == 0 {
+		return "-"
+	}
+	var sas, spiffe int
+	for _, id := range ids {
+		if g.Nodes[id].Kind == graph.KindSPIFFEID {
+			spiffe++
+		} else {
+			sas++
+		}
+	}
+	plural := func(n int, one string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return fmt.Sprintf("%d %ss", n, one)
+	}
+	var parts []string
+	if sas > 0 {
+		parts = append(parts, plural(sas, "service account"))
+	}
+	if spiffe > 0 {
+		parts = append(parts, plural(spiffe, "SPIFFE ID"))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func printReach(out io.Writer, format string, ids []string, query func(string) []snapshot.Reach, verb string, g *graph.Graph) int {
 	type result struct {
 		Node    string           `json:"node"`
 		Results []snapshot.Reach `json:"results"`
@@ -350,19 +478,27 @@ func printReach(out io.Writer, format string, ids []string, query func(string) [
 			if i > 0 {
 				fmt.Fprintln(out)
 			}
-			fmt.Fprintf(out, "%s %s:\n", r.Node, verb)
+			head := r.Node
+			if attrs := g.Nodes[r.Node].Attrs; attrs["impact"] != "" {
+				head += " (impact " + attrs["impact"] + ")"
+			}
+			fmt.Fprintf(out, "%s %s:\n", head, verb)
 			if len(r.Results) == 0 {
 				fmt.Fprintln(out, "  nothing")
 				continue
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "  VERDICT\tNODE\tTHROUGH\tAUDIENCES\tVIA\tNOTE")
+			fmt.Fprintln(tw, "  VERDICT\tNODE\tIMPACT\tTHROUGH\tAUDIENCES\tVIA\tNOTE")
 			for _, x := range r.Results {
 				through := x.Through
 				if through == "" {
 					through = "-"
 				}
-				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", x.Verdict, x.Node, through, strings.Join(x.Audiences, ","), x.Via, x.Note)
+				impact := x.Impact
+				if impact == "" {
+					impact = "-"
+				}
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.Verdict, x.Node, impact, through, strings.Join(x.Audiences, ","), x.Via, x.Note)
 			}
 			tw.Flush()
 		}

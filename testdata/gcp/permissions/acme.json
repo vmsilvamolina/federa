@@ -1,0 +1,6 @@
+{"project": "acme", "policy": {"bindings": [
+  {"role": "roles/editor", "members": ["serviceAccount:analytics-admin@acme.iam.gserviceaccount.com"]},
+  {"role": "roles/bigquery.dataViewer", "members": ["serviceAccount:payments-bq@acme.iam.gserviceaccount.com"]},
+  {"role": "roles/storage.objectAdmin", "members": ["serviceAccount:infra-gcs@acme.iam.gserviceaccount.com"]},
+  {"role": "roles/viewer", "members": ["user:ops@acme.example"]}
+]}}

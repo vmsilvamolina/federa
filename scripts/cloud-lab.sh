@@ -13,10 +13,11 @@
 #      SPIRE_RELEASE (spire), SPIFFE_ID (SPIFFE ID the SPIFFE principals trust).
 #
 # Every cloud resource is named federa-lab-* and tagged federa-lab=true. The
-# IAM roles have no permission policies and the managed identities no role
-# assignments, and the GCP service accounts live in a project of their own
-# with no other resources: obtaining their credentials grants nothing. The bucket serves
-# only the issuers' discovery documents and public keys.
+# permissions given to the lab principals, so that `federa impact` has
+# something to rank, reach only the lab: AWS policies scoped to the issuer
+# bucket or conditioned on a service that doesn't exist, Azure roles on the
+# lab resource group, GCP roles in a project of its own with no other
+# resources. The bucket serves only the issuers' discovery documents and public keys.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -100,13 +101,13 @@ provider() {
   echo "$arn"
 }
 
-# role NAME TRUST_JSON: create or update a role with no permissions.
+# role NAME TRUST_JSON: create or update a role.
 role() {
   if awsc iam get-role --role-name "$1" >/dev/null 2>&1; then
     awsc iam update-assume-role-policy --role-name "$1" --policy-document "$2"
   else
     awsc iam create-role --role-name "$1" --assume-role-policy-document "$2" \
-      --description "federa cloud lab; no permissions" --tags Key=federa-lab,Value=true >/dev/null
+      --description "federa cloud lab" --tags Key=federa-lab,Value=true >/dev/null
   fi
   echo "  aws role $1"
 }
@@ -123,6 +124,11 @@ fic() { # IDENTITY NAME ISSUER SUBJECT
   azc identity federated-credential create -g "$RG" --identity-name "$1" -n "$2" \
     --issuer "$3" --subject "$4" --audiences "$AZ_AUD" >/dev/null
   echo "  azure $1 <- $4"
+}
+
+rbac() { # PRINCIPAL_OBJECT_ID ROLE: assign ROLE on the lab resource group
+  azc role assignment create --assignee-object-id "$1" --assignee-principal-type ServicePrincipal \
+    --role "$2" --scope "$(azc group show -n "$RG" --query id -o tsv)" >/dev/null
 }
 
 gcpc() { gcloud --project "$GCP_PROJECT" --quiet "$@"; }
@@ -143,7 +149,7 @@ gcp_pool() { # POOL PROVIDER ISSUER [ALLOWED_AUDIENCES]
 
 gcp_bind() { # SA_NAME MEMBER
   gcpc iam service-accounts describe "$(gcp_sa "$1")" >/dev/null 2>&1 ||
-    gcpc iam service-accounts create "$1" --display-name="federa lab; no permissions" >/dev/null
+    gcpc iam service-accounts create "$1" --display-name="federa lab" >/dev/null
   gcpc iam service-accounts add-iam-policy-binding "$(gcp_sa "$1")" \
     --role=roles/iam.workloadIdentityUser --member="$2" >/dev/null
   echo "  gcp $1 <- $2"
@@ -197,6 +203,15 @@ EOF
   role federa-lab-exact "$(trustdoc "$kp" StringEquals "$c")"
   c=$(printf '{"%s:sub":"system:serviceaccount:*"}' "$KIND_HOST")
   role federa-lab-wildcard "$(trustdoc "$kp" StringLike "$c")"
+  # Permissions for 'impact', inert outside the lab: AWSDenyAll plus reading
+  # the lab bucket (limited), and iam:PassRole on every role but only to a
+  # service that does not exist (privesc, with conditions).
+  awsc iam attach-role-policy --role-name federa-lab-exact --policy-arn arn:aws:iam::aws:policy/AWSDenyAll
+  awsc iam put-role-policy --role-name federa-lab-exact --policy-name lab-read-issuer --policy-document \
+    "$(printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/kind/*"}]}' "$BUCKET")"
+  awsc iam put-role-policy --role-name federa-lab-wildcard --policy-name lab-passrole --policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:PassRole","Resource":"*","Condition":{"StringEquals":{"iam:PassedToService":"nothing.federa-lab.invalid"}}}]}'
+  echo "  aws permissions: exact limited, wildcard privesc"
 
   echo "== Azure identities (subscription $AZ_SUB, resource group $RG)"
   azc group create -n "$RG" -l "$LOC" --tags federa-lab=true >/dev/null
@@ -205,6 +220,10 @@ EOF
   shop=$(uami federa-lab-shop)
   fic federa-lab-kv kind-payments-api "$KIND_ISS" system:serviceaccount:payments:api
   fic federa-lab-shop kind-shop-other "$KIND_ISS" system:serviceaccount:shop:other
+  # Role assignments for 'impact', on the lab resource group only. Reader,
+  # because subscriptions often limit by policy which roles can be assigned;
+  # shop gets none.
+  rbac "$(azc identity show -g "$RG" -n federa-lab-kv --query principalId -o tsv)" Reader
 
   # An Entra app registration (collected with --azure-apps) with a service
   # principal, so the client credentials flow can issue it a token.
@@ -218,6 +237,8 @@ EOF
     az ad app federated-credential create --id "$AZ_APP_ID" --parameters "$(printf '{"name":"kind-payments-worker","issuer":"%s","subject":"system:serviceaccount:payments:worker","audiences":["%s"]}' "$KIND_ISS" "$AZ_AUD")" >/dev/null
   fi
   echo "  azure app federa-lab-app ($AZ_APP_ID) <- system:serviceaccount:payments:worker"
+  rbac "$(az ad sp show --id "$AZ_APP_ID" --query id -o tsv)" Reader
+  echo "  azure permissions: kv limited, shop none, app limited"
 
   local gsa=""
   if [[ $GCP_LAB == 1 ]]; then
@@ -234,6 +255,12 @@ EOF
     gcp_bind federa-lab-bq "principal://iam.googleapis.com/$(gcp_pool_path federa-lab)/subject/system:serviceaccount:payments:api"
     gcp_bind federa-lab-pool "principalSet://iam.googleapis.com/$(gcp_pool_path federa-lab-replay)/*"
     gsa=$(gcp_sa federa-lab-bq)
+    # Project roles for 'impact' (the project holds nothing else).
+    gcpc projects add-iam-policy-binding "$GCP_PROJECT" --member="serviceAccount:$(gcp_sa federa-lab-bq)" \
+      --role=roles/storage.objectViewer --condition=None >/dev/null
+    gcpc projects add-iam-policy-binding "$GCP_PROJECT" --member="serviceAccount:$(gcp_sa federa-lab-pool)" \
+      --role=roles/iam.serviceAccountTokenCreator --condition=None >/dev/null
+    echo "  gcp permissions: bq data, pool privesc"
   fi
 
   echo "== Workloads"
@@ -432,6 +459,16 @@ cmd_test() {
       done
     done
   fi
+  echo "== impact"
+  local imp want got
+  imp=$(bin/federa impact "$snap" -min none -o json 2>/dev/null || true)
+  for want in aws:federa-lab-exact=limited aws:federa-lab-wildcard=privesc azure:federa-lab-kv=limited \
+    azure:federa-lab-shop=none azure:app-federa-lab-app=limited \
+    ${GCP_PROJECT:+"gcp:$(gcp_sa federa-lab-bq)=data" "gcp:$(gcp_sa federa-lab-pool)=privesc"}; do
+    got=$(jq -r --arg p "${want%=*}" '.[] | select(.principal == $p) | .impact' <<<"$imp")
+    if [[ $got == "${want#*=}" ]]; then echo "ok   ${want%=*} impact $got"; else echo "FAIL ${want%=*} impact ${got:-unknown}, want ${want#*=}"; fail=1; fi
+  done
+
   [[ $fail == 0 ]] && echo "CLOUD LAB OK" || { echo "CLOUD LAB: federa and the clouds disagree"; exit 1; }
 }
 
@@ -447,6 +484,12 @@ cmd_down() {
   echo "== AWS"
   local r a
   for r in federa-lab-exact federa-lab-wildcard federa-lab-spiffe; do
+    for a in $(awsc iam list-attached-role-policies --role-name "$r" --query 'AttachedPolicies[].PolicyArn' --output text 2>/dev/null); do
+      awsc iam detach-role-policy --role-name "$r" --policy-arn "$a"
+    done
+    for a in $(awsc iam list-role-policies --role-name "$r" --query 'PolicyNames' --output text 2>/dev/null); do
+      awsc iam delete-role-policy --role-name "$r" --policy-name "$a"
+    done
     awsc iam delete-role --role-name "$r" 2>/dev/null && echo "  deleted role $r" || true
   done
   for a in "arn:aws:iam::$ACCOUNT:oidc-provider/$KIND_HOST" "arn:aws:iam::$ACCOUNT:oidc-provider/$SPIRE_HOST"; do

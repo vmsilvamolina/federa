@@ -101,6 +101,11 @@ func nodeLabel(g *graph.Graph, id string) string {
 	return id
 }
 
+// impactOf is the impact tier recorded on a principal node, or "".
+func impactOf(g *graph.Graph, id string) string {
+	return g.Nodes[id].Attrs["impact"]
+}
+
 func cloudName(c fed.Cloud) string {
 	switch c {
 	case fed.AWS:
@@ -196,7 +201,11 @@ func Mermaid(w io.Writer, g *graph.Graph, opts GraphOptions) error {
 	for _, gr := range groups(g) {
 		fmt.Fprintf(&b, "  subgraph %s[\"%s\"]\n", gr.id, mermaidText(gr.label))
 		for _, n := range gr.nodes {
-			fmt.Fprintf(&b, "    %s[\"%s\"]\n", id[n], mermaidText(nodeLabel(g, n)))
+			label := mermaidText(nodeLabel(g, n))
+			if imp := impactOf(g, n); imp != "" {
+				label += "<br/><small>" + imp + "</small>"
+			}
+			fmt.Fprintf(&b, "    %s[\"%s\"]\n", id[n], label)
 		}
 		b.WriteString("  end\n")
 	}
@@ -246,7 +255,11 @@ func DOT(w io.Writer, g *graph.Graph, opts GraphOptions) error {
 	for _, gr := range groups(g) {
 		fmt.Fprintf(&b, "  subgraph cluster_%s {\n    label=\"%s\";\n", gr.id, dotText(gr.label))
 		for _, n := range gr.nodes {
-			attrs := fmt.Sprintf("label=\"%s\"", dotText(nodeLabel(g, n)))
+			label := dotText(nodeLabel(g, n))
+			if imp := impactOf(g, n); imp != "" {
+				label += `\n` + imp
+			}
+			attrs := fmt.Sprintf("label=\"%s\"", label)
 			if opts.Risky[n] {
 				attrs += ", style=\"rounded,filled\", fillcolor=\"#fde2e2\", color=\"#c0392b\", penwidth=2"
 			}
