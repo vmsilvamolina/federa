@@ -4,7 +4,7 @@ LDFLAGS := -s -w \
 	-X github.com/vmsilvamolina/federa/internal/version.Version=$(VERSION) \
 	-X github.com/vmsilvamolina/federa/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test lint fmt demo images e2e clean
+.PHONY: build test lint fmt demo demo-gif images e2e clean
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o bin/federa ./cmd/federa
@@ -23,6 +23,10 @@ fmt:
 demo: build
 	bin/federa scan testdata || true
 	bin/federa who-can testdata -principal gcp:analytics-admin || true
+
+# Record docs/img/demo.gif (needs vhs).
+demo-gif: build
+	vhs docs/demo.tape
 
 # Regenerate docs/img (needs dot and mmdc).
 images:
