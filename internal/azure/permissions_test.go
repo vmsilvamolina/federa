@@ -27,10 +27,10 @@ func TestPrincipalImpact(t *testing.T) {
 		want     perm.Tier
 		evidence string
 	}{
-		{"oid-1", perm.Data, "Storage Blob Data Reader on /subscriptions/s1/resourceGroups/data"},
-		{"oid-2", perm.Admin, "Owner on /subscriptions/s1/resourceGroups/app"},
+		{"oid-1", perm.Data, "Storage Blob Data Reader on resource group data"},
+		{"oid-2", perm.Admin, "Owner on resource group app"},
 		{"oid-3", perm.Privesc, "federatedIdentityCredentials/write"},
-		{"oid-4", perm.Admin, "Everything But Auth on /subscriptions/s1: allows *"},
+		{"oid-4", perm.Admin, "Everything But Auth on subscription s1: allows *"},
 		{"oid-5", perm.None, ""},
 	}
 	for _, c := range cases {
@@ -51,5 +51,22 @@ func TestPrincipalImpact(t *testing.T) {
 	}
 	if _, ok := PrincipalImpact("", subs); ok {
 		t.Error("no object ID: impact unknown")
+	}
+}
+
+func TestShortScope(t *testing.T) {
+	for in, want := range map[string]string{
+		"/": "root",
+		"/providers/Microsoft.Management/managementGroups/corp": "management group corp",
+		"/subscriptions/s1":                   "subscription s1",
+		"/subscriptions/s1/resourceGroups/rg": "resource group rg",
+		"/subscriptions/s1/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv":                              "vaults/kv (resource group rg)",
+		"/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/sa/blobServices/default": "blobServices/default (resource group rg)",
+		"/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage":                                         "/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage",
+		"weird": "weird",
+	} {
+		if got := ShortScope(in); got != want {
+			t.Errorf("ShortScope(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

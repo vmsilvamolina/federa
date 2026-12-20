@@ -14,6 +14,8 @@ audience. Red edges are cross-cloud token replay.*
 
 Status: v0.2.0. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation, impact ranking from collected cloud permissions.
 
+![federa who-can and federa impact on the sample snapshot](docs/img/demo.gif)
+
 ## Install
 
 ```sh
@@ -96,10 +98,10 @@ each one:
 $ federa impact testdata
 IMPACT   PRINCIPAL            REACHABLE FROM                  PERMISSIONS
 admin    aws:wildcard-role    5 service accounts              AdministratorAccess: allows * on *
-admin    azure:legacy-app     5 service accounts              Contributor on /subscriptions/acme-prod
+admin    azure:legacy-app     5 service accounts              Contributor on subscription acme-prod
 admin    gcp:analytics-admin  5 service accounts              roles/editor on project acme
 privesc  aws:ci-deployer      -                               inline deploy-lambda: allows iam:PassRole on *
-data     azure:payments-kv    2 service accounts              Key Vault Secrets User on /subscriptions/acme-prod/resourceGroups/payments/providers/Microsoft.KeyVault/vaults/payments-kv
+data     azure:payments-kv    2 service accounts              Key Vault Secrets User on vaults/payments-kv (resource group payments)
 data     gcp:infra-gcs        1 service account, 1 SPIFFE ID  roles/storage.objectAdmin on project acme
 data     gcp:payments-bq      2 service accounts              roles/bigquery.dataViewer on project acme
 ```
@@ -330,6 +332,7 @@ make test    # unit tests; policy admission tests run when the kyverno CLI is in
 make lint    # gofmt + go vet
 make demo    # cross-cloud demo on testdata
 make images  # regenerate docs/img (needs dot and mmdc)
+make demo-gif  # re-record docs/img/demo.gif (needs vhs)
 make e2e     # real-cluster tests in kind (needs docker, kind, kubectl, helm)
 ```
 

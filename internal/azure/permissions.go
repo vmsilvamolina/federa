@@ -117,7 +117,7 @@ func PrincipalImpact(objectID string, subs []SubscriptionPermissions) (im perm.I
 			if !strings.EqualFold(a.PrincipalID, objectID) {
 				continue
 			}
-			where := a.RoleDefinitionName + " on " + a.Scope
+			where := a.RoleDefinitionName + " on " + ShortScope(a.Scope)
 			if a.Condition != "" {
 				where += " (with conditions)"
 			}
@@ -169,4 +169,28 @@ func allowsOp(actions, not []string, op string) bool {
 		}
 	}
 	return false
+}
+
+// ShortScope names an Azure RBAC scope for people: "subscription S",
+// "resource group G", "vaults/kv (resource group G)", "management group M".
+// Scopes it does not recognize are returned unchanged.
+func ShortScope(scope string) string {
+	parts := strings.Split(strings.Trim(scope, "/"), "/")
+	switch {
+	case scope == "/":
+		return "root"
+	case len(parts) == 4 && strings.EqualFold(parts[0], "providers") && strings.EqualFold(parts[2], "managementGroups"):
+		return "management group " + parts[3]
+	case len(parts) < 2 || !strings.EqualFold(parts[0], "subscriptions"):
+		return scope
+	case len(parts) == 2:
+		return "subscription " + parts[1]
+	case !strings.EqualFold(parts[2], "resourceGroups") || len(parts) < 4:
+		return scope
+	case len(parts) == 4:
+		return "resource group " + parts[3]
+	case len(parts) >= 8 && len(parts)%2 == 0 && strings.EqualFold(parts[4], "providers"):
+		return parts[len(parts)-2] + "/" + parts[len(parts)-1] + " (resource group " + parts[3] + ")"
+	}
+	return scope
 }
