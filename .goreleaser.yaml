@@ -25,3 +25,19 @@ changelog:
   sort: asc
   filters:
     exclude: ["^docs", "^test", "^chore"]
+homebrew_casks:
+  - repository:
+      owner: vmsilvamolina
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: https://github.com/vmsilvamolina/federa
+    description: What can this workload become, across clouds?
+    license: Apache-2.0
+    commit_msg_template: "feat(federa): update to {{ .Tag }}"
+    # The binaries are not notarized: drop the quarantine flag macOS adds on download.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/federa"]
+          end
