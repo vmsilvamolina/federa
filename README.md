@@ -12,7 +12,7 @@ and flags over-trusted federation.
 them in the dev cluster, can become a GCP admin by requesting a token with the AWS
 audience. Red edges are cross-cloud token replay.*
 
-Status: v0.2.0. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation, impact ranking from collected cloud permissions.
+Status: v0.2.1. Verdicts are checked against real AWS STS, Entra ID and Google STS token exchanges (`scripts/cloud-lab.sh`). Live collection through the cloud CLIs, SPIRE support, graph queries, SARIF / PolicyReport / Mermaid output, Kyverno policy generation, impact ranking from collected cloud permissions.
 
 ![federa who-can and federa impact on the sample snapshot](docs/img/demo.gif)
 
@@ -20,6 +20,12 @@ Status: v0.2.0. Verdicts are checked against real AWS STS, Entra ID and Google S
 
 ```sh
 go install github.com/vmsilvamolina/federa/cmd/federa@latest
+```
+
+Or with Homebrew:
+
+```sh
+brew install vmsilvamolina/tap/federa
 ```
 
 Or download a binary from the [releases page](https://github.com/vmsilvamolina/federa/releases) (Linux, macOS, Windows; amd64 and arm64).
